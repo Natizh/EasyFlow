@@ -95,3 +95,33 @@ struct WorkspaceReliabilityTests {
     }
   }
 }
+
+extension WorkspaceReliabilityTests {
+  @Test("A failed draft clear cannot silently allow termination")
+  func captureCommitFailure() async throws {
+    let db = try AppDatabase(inMemoryNamed: UUID().uuidString)
+    let repo = WorkspaceRepository(database: db)
+    let model = AppShellViewModel(repository: repo)
+    let revision = UUID()
+    try await repo.saveDraft(body: "Stored", revision: revision)
+    try await db.queue.write { database in
+      try database.execute(sql: """
+        CREATE TRIGGER rejectDraftDelete BEFORE DELETE ON quickNoteDraft
+        BEGIN SELECT RAISE(ABORT, 'fixture'); END
+        """)
+    }
+    model.start()
+    defer { model.stop() }
+    for _ in 0..<200 where model.quickNoteDraft != "Stored" {
+      try await Task.sleep(for: .milliseconds(10))
+    }
+    try #require(model.quickNoteDraft == "Stored")
+    model.setQuickNoteDraft("")
+    #expect(!(await model.flushPendingWrites()))
+    try await db.queue.write { database in
+      try database.execute(sql: "DROP TRIGGER rejectDraftDelete")
+    }
+    #expect(await model.flushPendingWrites())
+    #expect(try await repo.snapshot().draft == nil)
+  }
+}

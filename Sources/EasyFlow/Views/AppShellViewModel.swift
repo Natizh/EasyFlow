@@ -33,6 +33,7 @@ final class AppShellViewModel: ObservableObject {
   nonisolated let attachmentDirectory: URL
   private var captureTask: Task<Void, Never>?
   private var captureHasImages = false
+  private var captureCommitFailed = false
   private var pendingImages: [(id: UUID, data: [Data])] = []
   private typealias WorkspaceWrite = @MainActor () async throws -> Void
   private struct FailedWrite {
@@ -44,6 +45,7 @@ final class AppShellViewModel: ObservableObject {
   private var writeGeneration = 0
   @Published private var failedWrites: [FailedWrite] = []
   var unsavedChange: String? { failedWrites.first?.label }
+  var unsavedChangeID: String? { failedWrites.first?.key }
   private var taskSession = UUID()
   @Published private(set) var isCreatingTask = false
   @Published var newTaskTitle = ""
@@ -492,7 +494,15 @@ final class AppShellViewModel: ObservableObject {
     let revision = draftRevision
     let hasImages = captureHasImages || !pendingImages.isEmpty || !snapshot.draftAttachments.isEmpty
     guard !body.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || hasImages else {
-      enqueueCapture { [repository] in try? await repository.clearDraft(revision: revision) }
+      enqueueCapture { [self] in
+        do {
+          try await repository.clearDraft(revision: revision)
+          captureCommitFailed = false
+        } catch {
+          captureCommitFailed = true
+          errorMessage = error.localizedDescription
+        }
+      }
       return
     }
     isCommittingCapture = true
@@ -515,8 +525,12 @@ final class AppShellViewModel: ObservableObject {
         draftRevision = UUID()
         snapshot.draftAttachments = []
         captureHasImages = false
+        captureCommitFailed = false
         if refocus { requestQuickNoteFocus() }
-      } catch { errorMessage = error.localizedDescription }
+      } catch {
+        captureCommitFailed = true
+        errorMessage = error.localizedDescription
+      }
     }
   }
 
@@ -525,12 +539,13 @@ final class AppShellViewModel: ObservableObject {
     _ label: String, key: String = UUID().uuidString,
     _ operation: @escaping WorkspaceWrite
   ) {
+    if !failedWrites.isEmpty { failedWrites.removeAll { $0.key == key } }
     writeGeneration &+= 1
     let generation = writeGeneration
     let previous = writeTail
     writeTail = Task { [self] in
       await previous?.value
-      failedWrites.removeAll { $0.key == key }
+      if !failedWrites.isEmpty { failedWrites.removeAll { $0.key == key } }
       do {
         try await operation()
       } catch {
@@ -543,19 +558,24 @@ final class AppShellViewModel: ObservableObject {
 
   func retryFailedWrite() {
     guard let failure = failedWrites.first else { return }
+    if failure.key == "create-\(taskSession)" {
+      createMainTask()
+      return
+    }
     failedWrites.removeFirst()
     performWorkspaceWrite(failure.label, key: failure.key, failure.operation)
   }
 
-  func discardFailedWrite() {
-    if !failedWrites.isEmpty { failedWrites.removeFirst() }
+  func discardFailedWrite(id: String) {
+    guard failedWrites.first?.key == id else { return }
+    failedWrites.removeFirst()
   }
 
   func flushPendingWrites() async -> Bool {
     commitQuickNoteOnFocusLoss()
     await captureTask?.value
     while let pending = writeTail { await pending.value }
-    return failedWrites.isEmpty && !isCommittingCapture && pendingImages.isEmpty
+    return failedWrites.isEmpty && !captureCommitFailed && !isCommittingCapture && pendingImages.isEmpty
       && quickNoteDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
   }
 

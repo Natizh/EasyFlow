@@ -138,3 +138,9 @@ Automated tests cover:
 - retry and stale-result behavior.
 
 Manual tests cover real permission dialogs, list creation, changes from another Apple device, iCloud delay, revoked access, external list deletion, and app relaunch during pending work. Use test Reminders content only; never place live private data in fixtures, logs, screenshots, or Git.
+
+### Recovery and local changes
+
+After committing a local create, rename, completion or deletion, the workspace requests reconciliation when access is available. Requests during a run share one trailing pass. Local-only edits and normalized titles equal to the stored title do not trigger export. Partial failures keep Retry visible. A successful fetch alone cannot resolve a failed write.
+
+Only a valid fetch from the same writable list can supply evidence of disappearance. An unavailable original list pauses synchronization until access is restored. A nil fetch, authorization failure or unavailable calendar cannot be interpreted as an empty list. Previous generic errors and legacy missing markers never count as a confirmed absence. The second observation checks the mapping and evidence again inside the deletion transaction.

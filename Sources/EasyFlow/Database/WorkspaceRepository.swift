@@ -814,12 +814,15 @@ actor WorkspaceRepository {
     }
   }
 
+  // Legacy "missing" rows could have come from failed EventKit reads.
+  static let confirmedAbsence = "missing.valid"
+
   func invalidateMissingEvidence() throws {
     try database.queue.write { db in
       try db.execute(sql: """
         UPDATE reminderSync SET lastErrorCode = NULL
-        WHERE lastErrorCode = 'missing'
-        """)
+        WHERE lastErrorCode = ?
+        """, arguments: [Self.confirmedAbsence])
     }
   }
 
@@ -834,20 +837,29 @@ actor WorkspaceRepository {
     }
   }
 
-  func confirmExternalDeletion(taskID: UUID) throws {
+  @discardableResult
+  func confirmExternalDeletion(taskID: UUID, expectedMapping: String? = nil) throws -> Bool {
     defer { try? maintainAttachmentFiles() }
-    try database.queue.write { database in
-      guard var task = try MainTask.fetchOne(database, key: taskID) else { return }
+    return try database.queue.write { database in
+      guard var task = try MainTask.fetchOne(database, key: taskID) else { return true }
+      let sync = try ReminderSyncRecord.fetchOne(database, key: taskID)
+      if let expectedMapping {
+        guard sync?.calendarItemIdentifier == expectedMapping,
+          sync?.lastErrorCode == Self.confirmedAbsence else { return false }
+      }
       let timestamp = now()
-      task.deletedAt = timestamp
+      task.deletedAt = task.deletedAt ?? timestamp
       task.updatedAt = timestamp
       try task.update(database)
-      if var sync = try ReminderSyncRecord.fetchOne(database, key: taskID) {
+      if var sync {
+        sync.lastErrorCode = nil
+        sync.retryCount = 0
         sync.pendingMutation = nil
         sync.lastSuccessfulSyncAt = timestamp
         try sync.update(database)
       }
       try Self.enforceDeletedMainTaskRetention(in: database)
+      return true
     }
   }
 

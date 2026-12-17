@@ -2,6 +2,7 @@ import SwiftUI
 
 struct MainPanelView: View {
   @ObservedObject var model: AppShellViewModel
+  @State private var discardID: String?
 
   var body: some View {
     VStack(alignment: .leading, spacing: 16) {
@@ -10,7 +11,14 @@ struct MainPanelView: View {
           Text("Unsaved: \(change)").font(.caption)
           Spacer()
           Button("Retry") { model.retryFailedWrite() }
-          Button("Discard", role: .destructive) { model.discardFailedWrite() }
+          Button("Discard…", role: .destructive) { discardID = model.unsavedChangeID }
+            .confirmationDialog("Discard this unsaved change?", isPresented: Binding(
+              get: { discardID != nil },
+              set: { if !$0 { discardID = nil } }
+            ), titleVisibility: .visible, presenting: discardID) { id in
+              Button("Discard", role: .destructive) { model.discardFailedWrite(id: id) }
+              Button("Cancel", role: .cancel) {}
+            }
         }
       }
       quickNotes

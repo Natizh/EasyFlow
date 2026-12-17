@@ -180,11 +180,13 @@ final class RemindersSyncCoordinator: ObservableObject {
             complete = false
             try await repository.markSyncFailure(taskID: task.id, code: "delete")
           }
+        } else if sync?.pendingMutation == .delete {
+          try await repository.confirmExternalDeletion(taskID: task.id)
         }
         continue
       }
 
-      guard let identifier = sync?.calendarItemIdentifier else {
+      guard let sync, let identifier = sync.calendarItemIdentifier else {
         do {
           let created = try adapter.createReminder(
             inList: list.id,
@@ -208,16 +210,20 @@ final class RemindersSyncCoordinator: ObservableObject {
       }
 
       guard let external = externalByID.removeValue(forKey: identifier) else {
-        if sync?.lastErrorCode == "missing" {
-          try await repository.confirmExternalDeletion(taskID: task.id)
+        if sync.lastErrorCode == WorkspaceRepository.confirmedAbsence {
+          let deleted = try await repository.confirmExternalDeletion(
+            taskID: task.id, expectedMapping: identifier
+          )
+          if !deleted { complete = false }
         } else {
           complete = false
-          try await repository.markSyncFailure(taskID: task.id, code: "missing")
+          try await repository.markSyncFailure(taskID: task.id, code: WorkspaceRepository.confirmedAbsence)
         }
         continue
       }
       do {
-        if try await reconcileMapped(task: task, sync: sync!, external: external) == false { complete = false }
+        let resolved = try await reconcileMapped(task: task, sync: sync, external: external)
+        if !resolved { complete = false }
       } catch {
         complete = false
         try await repository.markSyncFailure(taskID: task.id, code: "update")

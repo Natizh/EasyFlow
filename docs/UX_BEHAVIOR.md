@@ -227,3 +227,9 @@ Symbol-only task/Step/note/image controls expose contextual names. Circular acti
 The reminder banner remains non-key/non-main and never posts a focus notification merely on appearance. Its native window and button name the task. Retirement hides its subtree immediately; stale animation completions cannot hide a newer banner. Activation of a still-active task opens and keys Secondary; an obsolete task reference does nothing.
 
 The accessibility verification record and release approval are documented in [ACCESSIBILITY_AUDIT.md](ACCESSIBILITY_AUDIT.md).
+
+### Interrupted workspace actions
+
+A failed submitted edit stays in memory for Retry or explicit Discard in Main. Orderly termination waits for local writes and stays open while a failure is unresolved. A newer edit to the same field supersedes its failed predecessor. New Step submissions retain separate retry payloads even when the editor has moved on. A completed New Task submission can only close its own composer session. Moving focus through an untouched title leaves the stored value unchanged.
+
+Clicking a reminder during Settings or image preview defers navigation until the last auxiliary window closes. Only the latest requested task can open, once, provided it is still active. Dismissing the workspace cancels the request.

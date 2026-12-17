@@ -703,3 +703,24 @@ extension RemindersSyncCoordinatorTests {
     #expect(adapter.createReminderCount == 1)
   }
 }
+
+extension RemindersSyncCoordinatorTests {
+  @Test("An old missing marker cannot confirm removal, and a local edit invalidates evidence")
+  func legacyMissingMarker() async throws {
+    let repository = try makeRepository()
+    let task = try await repository.createMainTask(title: "Keep", effort: .one)
+    let adapter = configuredAdapter()
+    let sync = RemindersSyncCoordinator(repository: repository, adapter: adapter)
+    sync.synchronize()
+    try await connected(sync)
+    let identifier = try #require(adapter.itemsByList["real-list"]?.first?.calendarItemIdentifier)
+    try await repository.markSyncFailure(taskID: task.id, code: "missing")
+    adapter.itemsByList["real-list"] = []
+    sync.synchronize()
+    try await eventually { sync.status == .error("Changes pending") }
+    try await repository.updateMainTask(id: task.id, title: "Keep this change")
+    let deleted = try await repository.confirmExternalDeletion(taskID: task.id, expectedMapping: identifier)
+    #expect(!deleted)
+    #expect(try await repository.snapshot().activeTasks.first?.title == "Keep this change")
+  }
+}

@@ -190,3 +190,7 @@ An attachment has a UUID, exactly one note/draft owner enforced by a check const
 Images are immutable files under Application Support `EasyFlow/Attachments`. PNG/JPEG originals are retained; other supported clipboard formats normalize to lossless PNG with orientation metadata. File staging/finalization precedes the metadata transaction. Failed batches leave note content unchanged and reclaim unreferenced files. No image bytes enter the app bundle or Reminders.
 
 Soft-deleted notes, completed tasks, and retained deleted tasks keep their attachments. Removing an individual image or physically purging its owner deletes metadata and queues its filename through a SQLite trigger. Cleanup drains this durable queue and removes abandoned staging/unreferenced files at startup and after destructive operations, without hidden-state polling. Referenced files, including soft-deleted content, are never orphan cleanup candidates. Failed file deletion retries later; missing files do not invalidate a note's text.
+
+### Live projection
+
+The observed workspace loads Steps and attached notes for active parents, inbox notes and the corresponding images. Draft attachments and the five recent completion summaries remain separate. Full repository snapshots retain historical relationships for inspection. This projection changes no stored rows or retention limits.
