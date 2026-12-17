@@ -2,7 +2,7 @@ import SwiftUI
 
 struct MainPanelView: View {
   @ObservedObject var model: AppShellViewModel
-  @State private var discardID: String?
+  @State private var discardID: UUID?
 
   var body: some View {
     VStack(alignment: .leading, spacing: 16) {

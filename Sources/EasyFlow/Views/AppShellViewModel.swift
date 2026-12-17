@@ -37,6 +37,7 @@ final class AppShellViewModel: ObservableObject {
   private var pendingImages: [(id: UUID, data: [Data])] = []
   private typealias WorkspaceWrite = @MainActor () async throws -> Void
   private struct FailedWrite {
+    let id = UUID()
     let key: String
     let label: String
     let operation: WorkspaceWrite
@@ -45,7 +46,7 @@ final class AppShellViewModel: ObservableObject {
   private var writeGeneration = 0
   @Published private var failedWrites: [FailedWrite] = []
   var unsavedChange: String? { failedWrites.first?.label }
-  var unsavedChangeID: String? { failedWrites.first?.key }
+  var unsavedChangeID: UUID? { failedWrites.first?.id }
   private var taskSession = UUID()
   @Published private(set) var isCreatingTask = false
   @Published var newTaskTitle = ""
@@ -566,8 +567,8 @@ final class AppShellViewModel: ObservableObject {
     performWorkspaceWrite(failure.label, key: failure.key, failure.operation)
   }
 
-  func discardFailedWrite(id: String) {
-    guard failedWrites.first?.key == id else { return }
+  func discardFailedWrite(id: UUID) {
+    guard failedWrites.first?.id == id else { return }
     failedWrites.removeFirst()
   }
 

@@ -155,3 +155,23 @@ extension WorkspaceReliabilityTests {
     #expect(try await repo.snapshot().stepsByTask.isEmpty)
   }
 }
+
+extension WorkspaceReliabilityTests {
+  @Test("A stale discard confirmation cannot discard a replacement edit")
+  func staleDiscard() async throws {
+    let repo = WorkspaceRepository(database: try AppDatabase(inMemoryNamed: UUID().uuidString))
+    let model = AppShellViewModel(repository: repo)
+    let id = UUID()
+    model.updateMainTask(id: id, title: "First")
+    #expect(!(await model.flushPendingWrites()))
+    let confirmation = try #require(model.unsavedChangeID)
+    model.updateMainTask(id: id, title: "Second")
+    #expect(!(await model.flushPendingWrites()))
+    model.discardFailedWrite(id: confirmation)
+    #expect(!(await model.flushPendingWrites()))
+    _ = try await repo.createMainTask(title: "Original", effort: .one, id: id)
+    model.retryFailedWrite()
+    #expect(await model.flushPendingWrites())
+    #expect(try await repo.snapshot().activeTasks.first?.title == "Second")
+  }
+}
