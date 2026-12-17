@@ -753,3 +753,50 @@ extension RemindersSyncCoordinatorTests {
     #expect(try await repository.snapshot().activeTasks.map(\.id) == [task.id])
   }
 }
+
+extension RemindersSyncCoordinatorTests {
+  @Test("Completing a task resolves concurrent renames before writing to Reminders")
+  func completionAndRename() async throws {
+    let repository = try makeRepository()
+    let task = try await repository.createMainTask(title: "Original", effort: .one)
+    let adapter = configuredAdapter()
+    let sync = RemindersSyncCoordinator(repository: repository, adapter: adapter)
+    sync.synchronize()
+    try await connected(sync)
+    adapter.itemsByList["real-list"]?[0].title = "Older remote rename"
+    adapter.itemsByList["real-list"]?[0].lastModifiedAt = .distantPast
+    try await repository.updateMainTask(id: task.id, title: "Newer local rename")
+    try await repository.completeMainTask(id: task.id)
+    sync.synchronize()
+    try await connected(sync)
+    #expect(adapter.updateReminderCount == 1)
+    #expect(adapter.itemsByList["real-list"]?.first?.title == "Newer local rename")
+    #expect(adapter.itemsByList["real-list"]?.first?.isCompleted == true)
+    #expect(try await repository.snapshot().recentlyCompleted.first?.title == "Newer local rename")
+  }
+
+  @Test("Late editor and completion callbacks preserve a pending deletion through retention")
+  func lateCallbacksAfterDelete() async throws {
+    let repository = try makeRepository()
+    let task = try await repository.createMainTask(title: "Delete", effort: .one)
+    let adapter = configuredAdapter()
+    let sync = RemindersSyncCoordinator(repository: repository, adapter: adapter)
+    sync.synchronize()
+    try await connected(sync)
+    try await repository.softDeleteMainTask(id: task.id)
+    try await repository.updateMainTask(id: task.id, title: "Late")
+    try await repository.completeMainTask(id: task.id)
+    #expect(try await repository.syncTaskStates().first?.sync?.pendingMutation == .delete)
+    // Keep the first deletion distinct at SQLite timestamp precision.
+    try await Task.sleep(for: .milliseconds(10))
+    for _ in 0..<WorkspaceRepository.deletedMainTaskRetentionLimit {
+      let other = try await repository.createMainTask(title: "Other", effort: .one)
+      try await repository.softDeleteMainTask(id: other.id)
+    }
+    #expect(try await repository.reminderDeletionTombstones().first?.taskID == task.id)
+    sync.synchronize()
+    try await connected(sync)
+    #expect(try await repository.snapshot().activeTasks.isEmpty)
+    #expect(adapter.itemsByList["real-list"]?.isEmpty == true)
+  }
+}

@@ -101,6 +101,8 @@ actor WorkspaceRepository {
       guard var task = try MainTask.fetchOne(database, key: id) else {
         throw WorkspaceError.taskNotFound
       }
+      // A disappearing editor must never replace a pending deletion with an update.
+      guard task.deletedAt == nil else { return false }
       let previousTitle = task.title
       if let title {
         let cleanTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -151,6 +153,7 @@ actor WorkspaceRepository {
       guard var task = try MainTask.fetchOne(database, key: id) else {
         throw WorkspaceError.taskNotFound
       }
+      guard task.deletedAt == nil, task.completedAt == nil else { return }
       let timestamp = now()
       task.completedAt = timestamp
       task.updatedAt = timestamp

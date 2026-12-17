@@ -260,19 +260,19 @@ final class RemindersSyncCoordinator: ObservableObject {
     sync: ReminderSyncRecord,
     external: ReminderItemSnapshot
   ) async throws -> Bool {
-    let external =
-      if task.completedAt != nil && !external.isCompleted {
-        try adapter.updateReminder(
-          identifier: external.calendarItemIdentifier,
-          title: external.title,
-          isCompleted: true
-        )
-      } else {
-        external
-      }
     guard let baselineTitle = sync.baselineTitle,
       let baselineCompleted = sync.baselineCompleted
     else {
+      let external =
+        if task.completedAt != nil && !external.isCompleted {
+          try adapter.updateReminder(
+            identifier: external.calendarItemIdentifier,
+            title: external.title,
+            isCompleted: true
+          )
+        } else {
+          external
+        }
       try await repository.markSyncSuccess(
         taskID: task.id,
         calendarItemIdentifier: external.calendarItemIdentifier,

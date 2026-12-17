@@ -31,19 +31,15 @@ enum ReminderReconciler {
         externalChangedAt: externalChangedAt,
         push: &push,
         pull: &pull
-      ),
-      let completed = resolve(
-        local: local.isCompleted,
-        baseline: baseline.isCompleted,
-        external: external.isCompleted,
-        localChangedAt: localChangedAt,
-        externalChangedAt: externalChangedAt,
-        push: &push,
-        pull: &pull
       )
     else {
       return .conflict
     }
+    // Completion is final. Resolve both fields from the original snapshots
+    // before a write to EventKit changes the timestamp used for title conflicts.
+    let completed = local.isCompleted || external.isCompleted
+    if completed != external.isCompleted { push = true }
+    if completed != local.isCompleted { pull = true }
     let resolved = ReminderCore(title: title, isCompleted: completed)
     if !push && !pull { return .noChange(resolved) }
     return .apply(resolved, pushExternal: push, pullLocal: pull)
