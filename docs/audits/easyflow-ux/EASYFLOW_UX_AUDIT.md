@@ -39,7 +39,6 @@ Eseguiti git status -sb, git log, git diff --check, swift package resolve --forc
 Riproduzione dalla radice cloud e output essenziale delle sonde, con dati sintetici.
 
 ```sh
-bash /workspace/.easyflow-tools/check-linux.sh
 bash docs/audits/easyflow-ux/diagnostics/run.sh
 python3 docs/audits/easyflow-ux/diagnostics/storage.py
 ```
