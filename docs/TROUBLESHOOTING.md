@@ -34,7 +34,7 @@ The current version has no restore or uncomplete action. Uncompleting its Apple 
 
 | What you see | What to do |
 | --- | --- |
-| An older build without in-app updates | Manually install v1.5.0 or a newer public release first. |
+| v1.5.0 or earlier | Manually install v1.5.1 or a newer public release. The v1.5.0 updater rejects GitHub’s current link capitalization. |
 | A development build | Rebuild from source or manually install a public build; public in-app installation is unavailable in this channel. |
 | Network or GitHub rate-limit error | Keep using the installed app and try a manual check later. |
 | Release visible without an install action | A public update needs the ZIP and both signed metadata assets. Use the official release's manual installation instructions. |
