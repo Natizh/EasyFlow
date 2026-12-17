@@ -5,6 +5,14 @@ struct MainPanelView: View {
 
   var body: some View {
     VStack(alignment: .leading, spacing: 16) {
+      if let change = model.unsavedChange {
+        HStack {
+          Text("Unsaved: \(change)").font(.caption)
+          Spacer()
+          Button("Retry") { model.retryFailedWrite() }
+          Button("Discard", role: .destructive) { model.discardFailedWrite() }
+        }
+      }
       quickNotes
       mainTasks
       collapseStripAndRecentlyCompleted
@@ -247,6 +255,7 @@ private struct NewTaskComposer: View {
     .onChange(of: model.newTaskTitleFocusRequestID) { _, _ in
       focusedField = .title
     }
+    .disabled(model.isSubmittingNewTask)
     .onExitCommand { model.cancelNewTaskCreation() }
   }
 }

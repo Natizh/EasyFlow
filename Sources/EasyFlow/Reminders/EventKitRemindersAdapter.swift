@@ -60,9 +60,9 @@ final class EventKitRemindersAdapter: RemindersAdapter {
   }
 
   func reminders(inList identifier: String) async throws -> [ReminderItemSnapshot] {
-    guard let list = eventStore.calendar(withIdentifier: identifier) else { return [] }
+    guard let list = eventStore.calendar(withIdentifier: identifier) else { throw CocoaError(.fileNoSuchFile) }
     let predicate = eventStore.predicateForReminders(in: [list])
-    let snapshots: [ReminderItemSnapshot] = await withCheckedContinuation { continuation in
+    let snapshots: [ReminderItemSnapshot] = try await withCheckedThrowingContinuation { continuation in
       Self.fetchReminderSnapshots(
         eventStore: eventStore,
         predicate: predicate,
@@ -163,10 +163,14 @@ final class EventKitRemindersAdapter: RemindersAdapter {
   nonisolated private static func fetchReminderSnapshots(
     eventStore: EKEventStore,
     predicate: NSPredicate,
-    continuation: CheckedContinuation<[ReminderItemSnapshot], Never>
+    continuation: CheckedContinuation<[ReminderItemSnapshot], any Error>
   ) {
     eventStore.fetchReminders(matching: predicate) { reminders in
-      let snapshots = (reminders ?? []).map(Self.snapshot)
+      guard let reminders else {
+        continuation.resume(throwing: CocoaError(.fileReadUnknown))
+        return
+      }
+      let snapshots = reminders.map(Self.snapshot)
       DispatchQueue.main.async {
         continuation.resume(returning: snapshots)
       }

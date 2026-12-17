@@ -63,6 +63,11 @@ final class AppShellCoordinator {
       self.process(.auxiliaryPresentationChanged(isPresented))
       if isPresented {
         self.process(.userInteracted)
+      } else if let id = self.stateMachine.takeDeferredReminder(
+        activeIDs: self.latestSnapshot.activeTasks.map(\.id)
+      ) {
+        self.process(.openFromReminder(.task(id: id)))
+        self.panelPresenter.focusSecondary()
       } else {
         self.lastPointerRegion = nil
         self.pointerMoved(to: NSEvent.mouseLocation)
@@ -302,7 +307,7 @@ final class AppShellCoordinator {
       return false
     }
     process(.openFromReminder(.task(id: taskID)))
-    return true
+    return !settingsIsPresented
   }
 
   private func schedule(timer: PanelTimer, after delay: TimeInterval) {

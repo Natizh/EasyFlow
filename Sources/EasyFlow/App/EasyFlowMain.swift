@@ -41,8 +41,8 @@ final class EasyFlowAppDelegate: NSObject, NSApplicationDelegate {
       let saved = await appShellCoordinator?.prepareToTerminate() ?? true
       if !saved {
         let alert = NSAlert()
-        alert.messageText = "Your Quick Note could not be saved."
-        alert.informativeText = "EasyFlow will stay open so you can retry without losing the draft."
+        alert.messageText = "Some changes could not be saved."
+        alert.informativeText = "EasyFlow will stay open. Reopen the workspace to review and retry unsaved changes."
         alert.runModal()
       }
       sender.reply(toApplicationShouldTerminate: saved)
