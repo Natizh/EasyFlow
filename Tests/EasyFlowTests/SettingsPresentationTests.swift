@@ -8,15 +8,16 @@ import Vision
 
 @Suite("Reminder Settings presentation")
 struct SettingsPresentationTests {
-  @Test("Packaged public app renders Settings without development controls")
+  @Test("Packaged public app renders Settings without development controls",
+    .enabled(if: ProcessInfo.processInfo.environment["EASYFLOW_PUBLIC_APP_FIXTURE"] != nil))
   @MainActor func publicBuildOmitsDevelopmentControls() throws {
     guard let fixturePath = ProcessInfo.processInfo.environment["EASYFLOW_PUBLIC_APP_FIXTURE"] else { return }
     let bundleURL = URL(fileURLWithPath: fixturePath, isDirectory: true)
     let bundle = try #require(Bundle(url: bundleURL))
     let identity = UpdateBuildIdentity(bundle: bundle)
     #expect(identity.channel == .publicRelease)
-    #expect(identity.version == SemanticVersion("1.5.0"))
-    #expect(identity.buildNumber == "9")
+    #expect(identity.version == SemanticVersion("1.5.1"))
+    #expect(identity.buildNumber == "10")
     #expect(identity.canInstallUpdates)
 
     let defaults = try #require(UserDefaults(suiteName: "EasyFlowPublicSettingsAudit-\(UUID())"))

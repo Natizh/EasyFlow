@@ -4,6 +4,8 @@
 
 EasyFlow checks the public GitHub Releases `latest` endpoint for stable releases. The endpoint excludes drafts and prereleases; EasyFlow also checks those flags and compares numeric `major.minor.patch` versions before offering anything. Automatic checks are enabled by default in public builds, start about ten seconds after launch when due, and run at most once per 24 hours while the app remains open. Manual checks are always available in Settings. A GitHub rate limit or network error leaves the installed app untouched.
 
+The v1.5.0 client requires lowercase repository paths and rejects GitHub’s current EasyFlow URLs. Install v1.5.1 or later manually when available. Starting with v1.5.1, both repository spellings are accepted. The signed manifest still uses the original repository identifier and pinned trust key.
+
 ## Trust and limitations
 
 The updater does not use Sparkle, a server, or a Developer ID. Each public updater build pins a 32-byte Ed25519 public key in its `Info.plist`. Three assets are required for an in-app update:
