@@ -214,7 +214,8 @@ actor WorkspaceRepository {
     let timestamp = now()
 
     return try database.queue.write { database in
-      guard try MainTask.fetchOne(database, key: mainTaskID) != nil else {
+      guard let parent = try MainTask.fetchOne(database, key: mainTaskID),
+        parent.deletedAt == nil, parent.completedAt == nil else {
         throw WorkspaceError.taskNotFound
       }
       let nextIndex = try Self.nextSortIndex(
@@ -537,7 +538,7 @@ actor WorkspaceRepository {
         throw WorkspaceError.noteNotFound
       }
       guard let task = try MainTask.fetchOne(database, key: mainTaskID),
-        task.deletedAt == nil
+        task.deletedAt == nil, task.completedAt == nil
       else {
         throw WorkspaceError.taskNotFound
       }
@@ -731,8 +732,9 @@ actor WorkspaceRepository {
       let changed = expected.map {
         task.title != $0.title || task.completedAt != $0.completedAt || task.deletedAt != $0.deletedAt
       } ?? false
-      if !changed {
-        task.title = title
+      // Merge independent changes even if the other field changed during the fetch.
+      if task.deletedAt == nil {
+        if expected == nil || task.title == expected?.title { task.title = title }
         if isCompleted { task.completedAt = task.completedAt ?? timestamp }
       }
       task.reminderIdentifier = calendarItemIdentifier

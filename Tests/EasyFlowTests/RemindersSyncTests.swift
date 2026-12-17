@@ -15,6 +15,7 @@ final class FakeRemindersAdapter: RemindersAdapter {
   var deleteReminderCount = 0
   var failCreateCount = 0
   var failRead = false
+  var revokeDuringRead = false
   var fetchCount = 0
   var failDeleteCount = 0
   var requestAccessCount = 0
@@ -38,6 +39,7 @@ final class FakeRemindersAdapter: RemindersAdapter {
 
   func reminders(inList identifier: String) async throws -> [ReminderItemSnapshot] {
     fetchCount += 1
+    if revokeDuringRead { authorizationState = .denied }
     if failRead { throw CocoaError(.fileReadUnknown) }
     return itemsByList[identifier] ?? []
   }
@@ -722,5 +724,32 @@ extension RemindersSyncCoordinatorTests {
     let deleted = try await repository.confirmExternalDeletion(taskID: task.id, expectedMapping: identifier)
     #expect(!deleted)
     #expect(try await repository.snapshot().activeTasks.first?.title == "Keep this change")
+  }
+}
+
+extension RemindersSyncCoordinatorTests {
+  @Test("Invalid snapshots and revoked access cannot confirm a missing reminder")
+  func interruptedFetch() async throws {
+    let repository = try makeRepository()
+    let task = try await repository.createMainTask(title: "Keep", effort: .one)
+    let adapter = configuredAdapter()
+    let sync = RemindersSyncCoordinator(repository: repository, adapter: adapter)
+    sync.synchronize()
+    try await connected(sync)
+    let item = try #require(adapter.itemsByList["real-list"]?.first)
+    adapter.itemsByList["real-list"] = [item, item]
+    sync.synchronize()
+    try await eventually { sync.status == .error("Synchronization failed") }
+    adapter.itemsByList["real-list"] = []
+    sync.retry()
+    try await eventually { sync.status == .error("Changes pending") }
+    adapter.revokeDuringRead = true
+    sync.retry()
+    try await eventually { sync.status == .denied }
+    adapter.revokeDuringRead = false
+    adapter.authorizationState = .fullAccess
+    sync.retry()
+    try await eventually { sync.status == .error("Changes pending") }
+    #expect(try await repository.snapshot().activeTasks.map(\.id) == [task.id])
   }
 }

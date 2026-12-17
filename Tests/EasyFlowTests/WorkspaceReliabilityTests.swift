@@ -125,3 +125,33 @@ extension WorkspaceReliabilityTests {
     #expect(try await repo.snapshot().draft == nil)
   }
 }
+
+extension WorkspaceReliabilityTests {
+  @Test("A local rename cannot suppress a concurrent remote completion")
+  func renameDuringCompletion() async throws {
+    let repo = WorkspaceRepository(database: try AppDatabase(inMemoryNamed: UUID().uuidString))
+    let task = try await repo.createMainTask(title: "Original", effort: .one)
+    try await repo.updateMainTask(id: task.id, title: "Edited")
+    try await repo.applyExternalCore(taskID: task.id, title: "Original", isCompleted: true,
+      calendarItemIdentifier: "mapped", externalIdentifier: nil, externalModifiedAt: nil, expected: task)
+    #expect(try await repo.snapshot().recentlyCompleted.first?.title == "Edited")
+    #expect(try await repo.syncTaskStates().first?.sync?.pendingMutation == .update)
+  }
+
+  @Test("Queued actions cannot hide a note or Step under an inactive parent")
+  func staleTaskTarget() async throws {
+    let repo = WorkspaceRepository(database: try AppDatabase(inMemoryNamed: UUID().uuidString))
+    let task = try await repo.createMainTask(title: "Target", effort: .two)
+    let note = try #require(try await repo.commitDraft(body: "Inbox", revision: UUID()))
+    try await repo.completeMainTask(id: task.id)
+    await #expect(throws: WorkspaceError.taskNotFound) {
+      try await repo.moveQuickNote(id: note.id, to: task.id)
+    }
+    try await repo.softDeleteMainTask(id: task.id)
+    await #expect(throws: WorkspaceError.taskNotFound) {
+      _ = try await repo.createStep(mainTaskID: task.id, title: "Invisible")
+    }
+    #expect(try await repo.snapshot().quickNotes.first?.id == note.id)
+    #expect(try await repo.snapshot().stepsByTask.isEmpty)
+  }
+}

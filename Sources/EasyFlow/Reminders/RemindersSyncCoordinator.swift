@@ -128,6 +128,14 @@ final class RemindersSyncCoordinator: ObservableObject {
       }
       let externalItems = try await adapter.reminders(inList: list.id)
       try Task.checkCancellation()
+      // Access or the selected calendar can disappear while EventKit is fetching.
+      guard adapter.authorizationState == .fullAccess,
+        try adapter.lists().contains(where: { $0.id == list.id && $0.isWritable })
+      else {
+        try await repository.invalidateMissingEvidence()
+        status = adapter.authorizationState == .fullAccess ? .error("Original list unavailable") : .denied
+        return
+      }
       let complete = try await reconcile(list: list, externalItems: externalItems)
       status = complete ? .connected : .error("Changes pending")
     } catch {
@@ -143,9 +151,12 @@ final class RemindersSyncCoordinator: ObservableObject {
     var complete = true
     let deletionTombstones = try await repository.reminderDeletionTombstones()
     let states = try await repository.syncTaskStates()
-    var externalByID = Dictionary(
-      uniqueKeysWithValues: externalItems.map { ($0.calendarItemIdentifier, $0) }
-    )
+    var externalByID: [String: ReminderItemSnapshot] = [:]
+    for item in externalItems {
+      let id = item.calendarItemIdentifier
+      guard !id.isEmpty, externalByID[id] == nil else { throw CocoaError(.fileReadCorruptFile) }
+      externalByID[id] = item
+    }
 
     for tombstone in deletionTombstones {
       try Task.checkCancellation()
