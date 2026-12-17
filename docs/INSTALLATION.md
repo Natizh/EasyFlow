@@ -34,8 +34,8 @@ Only Main Task **title, completion, and existence** synchronize. Notes, images, 
 
 | Installed build | How to update |
 | --- | --- |
-| Older than v1.5.0 | Manually install v1.5.0 or a newer public release to establish the updater's trusted key. |
-| Public v1.5.0 or later | Open Settings → Software Updates. Check for updates and choose Install Update when a verified release is available. |
+| v1.5.0 or earlier | Install v1.5.1 or a newer public release manually when available. The v1.5.0 updater rejects the capitalization in current GitHub links. |
+| Public v1.5.1 or later | Open Settings → Software Updates. Check for updates and choose Install Update when a verified release is available. |
 | Local source/development build | Rebuild from source, or manually install a public release. Development builds cannot install public releases in-app. |
 
 Public builds check GitHub quietly, about daily, when automatic checks are enabled. Installation requires your action. EasyFlow authenticates updater metadata with a pinned Ed25519 key and verifies the archive before replacement; this is separate from Apple Developer ID signing and notarization.

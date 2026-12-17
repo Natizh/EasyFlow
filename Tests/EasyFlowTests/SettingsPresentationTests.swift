@@ -8,15 +8,16 @@ import Vision
 
 @Suite("Reminder Settings presentation")
 struct SettingsPresentationTests {
-  @Test("Packaged public app renders Settings without development controls")
-  @MainActor func publicBuildOmitsDevelopmentControls() throws {
+  @Test("Packaged public app renders Settings without development controls",
+    .enabled(if: ProcessInfo.processInfo.environment["EASYFLOW_PUBLIC_APP_FIXTURE"] != nil))
+  @MainActor func publicBuildOmitsDevelopmentControls() async throws {
     guard let fixturePath = ProcessInfo.processInfo.environment["EASYFLOW_PUBLIC_APP_FIXTURE"] else { return }
     let bundleURL = URL(fileURLWithPath: fixturePath, isDirectory: true)
     let bundle = try #require(Bundle(url: bundleURL))
     let identity = UpdateBuildIdentity(bundle: bundle)
     #expect(identity.channel == .publicRelease)
-    #expect(identity.version == SemanticVersion("1.5.0"))
-    #expect(identity.buildNumber == "9")
+    #expect(identity.version == SemanticVersion("1.5.1"))
+    #expect(identity.buildNumber == "10")
     #expect(identity.canInstallUpdates)
 
     let defaults = try #require(UserDefaults(suiteName: "EasyFlowPublicSettingsAudit-\(UUID())"))
@@ -33,17 +34,22 @@ struct SettingsPresentationTests {
     window.contentView = host
     window.orderFrontRegardless()
     host.layoutSubtreeIfNeeded()
-    RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+    try await Task.sleep(for: .milliseconds(50))
 
     let bitmap = try #require(host.bitmapImageRepForCachingDisplay(in: host.bounds))
     host.cacheDisplay(in: host.bounds, to: bitmap)
+    window.orderOut(nil)
     let image = try #require(bitmap.representation(using: .png, properties: [:]))
-    let recognition = VNRecognizeTextRequest()
-    recognition.recognitionLevel = .accurate
-    try VNImageRequestHandler(data: image).perform([recognition])
-    let renderedText = (recognition.results ?? [])
-      .compactMap { $0.topCandidates(1).first?.string }
-      .joined(separator: "\n")
+    // Vision can take seconds on a cold start. Keep the main actor available
+    // for other tests waiting on editor submissions and database observations.
+    let renderedText = try await Task.detached {
+      let recognition = VNRecognizeTextRequest()
+      recognition.recognitionLevel = .accurate
+      try VNImageRequestHandler(data: image).perform([recognition])
+      return (recognition.results ?? [])
+        .compactMap { $0.topCandidates(1).first?.string }
+        .joined(separator: "\n")
+    }.value
     #expect(renderedText.contains("Software Updates"))
     #expect(renderedText.contains("Check for Updates"))
     for forbidden in [
@@ -53,7 +59,6 @@ struct SettingsPresentationTests {
     ] {
       #expect(!renderedText.contains(forbidden))
     }
-    window.orderOut(nil)
   }
   @Test("Minute controls use bounded five-minute adjustments")
   func minuteAdjustmentBounds() {

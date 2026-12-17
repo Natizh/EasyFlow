@@ -33,8 +33,21 @@ final class AppShellViewModel: ObservableObject {
   nonisolated let attachmentDirectory: URL
   private var captureTask: Task<Void, Never>?
   private var captureHasImages = false
+  private var captureCommitFailed = false
   private var pendingImages: [(id: UUID, data: [Data])] = []
-  private var workspaceWrites: [UUID: Task<Void, Never>] = [:]
+  private typealias WorkspaceWrite = @MainActor () async throws -> Void
+  private struct FailedWrite {
+    let id = UUID()
+    let key: String
+    let label: String
+    let operation: WorkspaceWrite
+  }
+  private var writeTail: Task<Void, Never>?
+  private var writeGeneration = 0
+  @Published private var failedWrites: [FailedWrite] = []
+  var unsavedChange: String? { failedWrites.first?.label }
+  var unsavedChangeID: UUID? { failedWrites.first?.id }
+  private var taskSession = UUID()
   @Published private(set) var isCreatingTask = false
   @Published var newTaskTitle = ""
   @Published var newTaskEffort: Effort?
@@ -93,7 +106,7 @@ final class AppShellViewModel: ObservableObject {
   private var draftSaveTask: Task<Void, Never>?
   private var draftRevision = UUID()
   private var loadedInitialDraft = false
-  private var isSubmittingNewTask = false
+  @Published private(set) var isSubmittingNewTask = false
 
   static let appearanceModeKey = "appearanceMode"
   static let panelSideKey = "panelSide"
@@ -250,6 +263,8 @@ final class AppShellViewModel: ObservableObject {
   }
 
   func beginNewTaskCreation() {
+    taskSession = UUID()
+    isSubmittingNewTask = false
     isCreatingTask = true
     newTaskEffort = .one
     newTaskTitleFocusRequestID &+= 1
@@ -258,6 +273,7 @@ final class AppShellViewModel: ObservableObject {
   }
 
   func cancelNewTaskCreation() {
+    taskSession = UUID()
     isCreatingTask = false
     newTaskTitle = ""
     newTaskEffort = nil
@@ -452,16 +468,14 @@ final class AppShellViewModel: ObservableObject {
 
   func pasteImages(_ images: [Data], into noteID: UUID) {
     registerInteraction()
-    performWorkspaceWrite { [self] in
-      do { try await repository.addImages(images, to: .note(noteID)) }
-      catch { errorMessage = error.localizedDescription }
+    performWorkspaceWrite("Paste images") { [repository] in
+      try await repository.addImages(images, to: .note(noteID))
     }
   }
 
   func removeAttachment(_ id: UUID) {
-    performWorkspaceWrite { [self] in
-      do { try await repository.removeAttachment(id: id) }
-      catch { errorMessage = error.localizedDescription }
+    performWorkspaceWrite("Remove attachment") { [repository] in
+      try await repository.removeAttachment(id: id)
     }
   }
 
@@ -481,7 +495,15 @@ final class AppShellViewModel: ObservableObject {
     let revision = draftRevision
     let hasImages = captureHasImages || !pendingImages.isEmpty || !snapshot.draftAttachments.isEmpty
     guard !body.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || hasImages else {
-      enqueueCapture { [repository] in try? await repository.clearDraft(revision: revision) }
+      enqueueCapture { [self] in
+        do {
+          try await repository.clearDraft(revision: revision)
+          captureCommitFailed = false
+        } catch {
+          captureCommitFailed = true
+          errorMessage = error.localizedDescription
+        }
+      }
       return
     }
     isCommittingCapture = true
@@ -504,24 +526,57 @@ final class AppShellViewModel: ObservableObject {
         draftRevision = UUID()
         snapshot.draftAttachments = []
         captureHasImages = false
+        captureCommitFailed = false
         if refocus { requestQuickNoteFocus() }
-      } catch { errorMessage = error.localizedDescription }
+      } catch {
+        captureCommitFailed = true
+        errorMessage = error.localizedDescription
+      }
     }
   }
 
-  private func performWorkspaceWrite(_ operation: @escaping @MainActor () async -> Void) {
-    let id = UUID()
-    workspaceWrites[id] = Task { [self] in
-      await operation()
-      workspaceWrites[id] = nil
+  // Serialize edits so an older failed save cannot overwrite a later correction.
+  private func performWorkspaceWrite(
+    _ label: String, key: String = UUID().uuidString,
+    _ operation: @escaping WorkspaceWrite
+  ) {
+    if !failedWrites.isEmpty { failedWrites.removeAll { $0.key == key } }
+    writeGeneration &+= 1
+    let generation = writeGeneration
+    let previous = writeTail
+    writeTail = Task { [self] in
+      await previous?.value
+      if !failedWrites.isEmpty { failedWrites.removeAll { $0.key == key } }
+      do {
+        try await operation()
+      } catch {
+        failedWrites.append(FailedWrite(key: key, label: label, operation: operation))
+        errorMessage = error.localizedDescription
+      }
+      if generation == writeGeneration { writeTail = nil }
     }
+  }
+
+  func retryFailedWrite() {
+    guard let failure = failedWrites.first else { return }
+    if failure.key == "create-\(taskSession)" {
+      createMainTask()
+      return
+    }
+    failedWrites.removeFirst()
+    performWorkspaceWrite(failure.label, key: failure.key, failure.operation)
+  }
+
+  func discardFailedWrite(id: UUID) {
+    guard failedWrites.first?.id == id else { return }
+    failedWrites.removeFirst()
   }
 
   func flushPendingWrites() async -> Bool {
     commitQuickNoteOnFocusLoss()
     await captureTask?.value
-    for write in Array(workspaceWrites.values) { await write.value }
-    return !isCommittingCapture && pendingImages.isEmpty
+    while let pending = writeTail { await pending.value }
+    return failedWrites.isEmpty && !captureCommitFailed && !isCommittingCapture && pendingImages.isEmpty
       && quickNoteDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
   }
 
@@ -531,17 +586,17 @@ final class AppShellViewModel: ObservableObject {
     let title = newTaskTitle
     guard !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
     isSubmittingNewTask = true
-    performWorkspaceWrite { [weak self, repository] in
-      do {
-        _ = try await repository.createMainTask(title: title, effort: effort)
-        self?.newTaskTitle = ""
-        self?.newTaskEffort = nil
-        self?.isCreatingTask = false
-        self?.isSubmittingNewTask = false
-      } catch {
-        self?.isSubmittingNewTask = false
-        self?.errorMessage = error.localizedDescription
+    let session = taskSession
+    performWorkspaceWrite("New task", key: "create-\(session)") { [weak self, repository] in
+      defer {
+        if self?.taskSession == session { self?.isSubmittingNewTask = false }
       }
+      _ = try await repository.createMainTask(title: title, effort: effort)
+      self?.remindersSync.localCoreChanged()
+      guard let self, self.taskSession == session else { return }
+      self.newTaskTitle = ""
+      self.newTaskEffort = nil
+      self.isCreatingTask = false
     }
   }
 
@@ -553,19 +608,16 @@ final class AppShellViewModel: ObservableObject {
     descriptionAttributes: RichTextAttributes? = nil,
     style: ItemStyle? = nil
   ) {
-    performWorkspaceWrite { [weak self, repository] in
-      do {
-        try await repository.updateMainTask(
-          id: id,
-          title: title,
-          effort: effort,
-          description: description,
-          descriptionAttributes: descriptionAttributes,
-          style: style
-        )
-      } catch {
-        self?.errorMessage = error.localizedDescription
-      }
+    performWorkspaceWrite("Task edit", key: "task-\(id)-\(title != nil)-\(description != nil)-\(effort != nil)-\(style != nil)") { [weak self, repository] in
+      let renamed = try await repository.updateMainTask(
+        id: id,
+        title: title,
+        effort: effort,
+        description: description,
+        descriptionAttributes: descriptionAttributes,
+        style: style
+      )
+      if renamed { self?.remindersSync.localCoreChanged() }
     }
   }
 
@@ -578,28 +630,22 @@ final class AppShellViewModel: ObservableObject {
   }
 
   func setMainTaskReminderExcluded(_ id: UUID, excluded: Bool) {
-    performWorkspaceWrite { [weak self, repository] in
-      do {
-        try await repository.setMainTaskReminderExcluded(id: id, excluded: excluded)
-      } catch {
-        self?.errorMessage = error.localizedDescription
-      }
+    performWorkspaceWrite("Reminder preference", key: "excluded-\(id)") { [repository] in
+      try await repository.setMainTaskReminderExcluded(id: id, excluded: excluded)
     }
   }
 
   func completeMainTask(_ id: UUID) {
-    performWorkspaceWrite { [weak self, repository] in
-      do { try await repository.completeMainTask(id: id) } catch {
-        self?.errorMessage = error.localizedDescription
-      }
+    performWorkspaceWrite("Complete task", key: "complete-\(id)") { [weak self, repository] in
+      try await repository.completeMainTask(id: id)
+      self?.remindersSync.localCoreChanged()
     }
   }
 
   func deleteMainTask(_ id: UUID) {
-    performWorkspaceWrite { [weak self, repository] in
-      do { try await repository.softDeleteMainTask(id: id) } catch {
-        self?.errorMessage = error.localizedDescription
-      }
+    performWorkspaceWrite("Delete task", key: "delete-\(id)") { [weak self, repository] in
+      try await repository.softDeleteMainTask(id: id)
+      self?.remindersSync.localCoreChanged()
     }
   }
 
@@ -611,10 +657,8 @@ final class AppShellViewModel: ObservableObject {
         before: targetID
       )
     else { return }
-    performWorkspaceWrite { [weak self, repository] in
-      do { try await repository.reorderMainTasks(ids: ids) } catch {
-        self?.errorMessage = error.localizedDescription
-      }
+    performWorkspaceWrite("Task order", key: "taskOrder") { [repository] in
+      try await repository.reorderMainTasks(ids: ids)
     }
   }
 
@@ -626,18 +670,14 @@ final class AppShellViewModel: ObservableObject {
         toInsertionIndex: toInsertionIndex
       )
     else { return }
-    performWorkspaceWrite { [weak self, repository] in
-      do { try await repository.reorderMainTasks(ids: ids) } catch {
-        self?.errorMessage = error.localizedDescription
-      }
+    performWorkspaceWrite("Task order", key: "taskOrder") { [repository] in
+      try await repository.reorderMainTasks(ids: ids)
     }
   }
 
   func createStep(mainTaskID: UUID, title: String) {
-    performWorkspaceWrite { [weak self, repository] in
-      do { _ = try await repository.createStep(mainTaskID: mainTaskID, title: title) } catch {
-        self?.errorMessage = error.localizedDescription
-      }
+    performWorkspaceWrite("New step") { [repository] in
+      _ = try await repository.createStep(mainTaskID: mainTaskID, title: title)
     }
   }
 
@@ -650,20 +690,16 @@ final class AppShellViewModel: ObservableObject {
     isCompleted: Bool? = nil,
     style: ItemStyle? = nil
   ) {
-    performWorkspaceWrite { [weak self, repository] in
-      do {
-        try await repository.updateStep(
-          id: id,
-          title: title,
-          titleAttributes: titleAttributes,
-          notes: notes,
-          notesAttributes: notesAttributes,
-          isCompleted: isCompleted,
-          style: style
-        )
-      } catch {
-        self?.errorMessage = error.localizedDescription
-      }
+    performWorkspaceWrite("Step edit", key: "step-\(id)-\(title != nil)-\(notes != nil)-\(isCompleted != nil)-\(style != nil)") { [repository] in
+      try await repository.updateStep(
+        id: id,
+        title: title,
+        titleAttributes: titleAttributes,
+        notes: notes,
+        notesAttributes: notesAttributes,
+        isCompleted: isCompleted,
+        style: style
+      )
     }
   }
 
@@ -676,10 +712,8 @@ final class AppShellViewModel: ObservableObject {
   }
 
   func deleteStep(_ id: UUID) {
-    performWorkspaceWrite { [weak self, repository] in
-      do { try await repository.softDeleteStep(id: id) } catch {
-        self?.errorMessage = error.localizedDescription
-      }
+    performWorkspaceWrite("Delete step", key: "deleteStep-\(id)") { [repository] in
+      try await repository.softDeleteStep(id: id)
     }
   }
 
@@ -691,10 +725,8 @@ final class AppShellViewModel: ObservableObject {
         before: targetID
       )
     else { return }
-    performWorkspaceWrite { [weak self, repository] in
-      do { try await repository.reorderSteps(mainTaskID: mainTaskID, ids: ids) } catch {
-        self?.errorMessage = error.localizedDescription
-      }
+    performWorkspaceWrite("Step order", key: "stepOrder-\(mainTaskID)") { [repository] in
+      try await repository.reorderSteps(mainTaskID: mainTaskID, ids: ids)
     }
   }
 
@@ -706,51 +738,37 @@ final class AppShellViewModel: ObservableObject {
         toInsertionIndex: toInsertionIndex
       )
     else { return }
-    performWorkspaceWrite { [weak self, repository] in
-      do { try await repository.reorderSteps(mainTaskID: mainTaskID, ids: ids) } catch {
-        self?.errorMessage = error.localizedDescription
-      }
+    performWorkspaceWrite("Step order", key: "stepOrder-\(mainTaskID)") { [repository] in
+      try await repository.reorderSteps(mainTaskID: mainTaskID, ids: ids)
     }
   }
 
   func updateNoteTitle(id: UUID, title: String?) {
-    performWorkspaceWrite { [weak self, repository] in
-      do { try await repository.updateNoteTitle(id: id, title: title) } catch {
-        self?.errorMessage = error.localizedDescription
-      }
+    performWorkspaceWrite("Note title", key: "noteTitle-\(id)") { [repository] in
+      try await repository.updateNoteTitle(id: id, title: title)
     }
   }
 
   func updateNoteBody(id: UUID, body: String) {
-    performWorkspaceWrite { [weak self, repository] in
-      do { try await repository.updateNoteBody(id: id, body: body) } catch {
-        self?.errorMessage = error.localizedDescription
-      }
+    performWorkspaceWrite("Note body", key: "noteBody-\(id)") { [repository] in
+      try await repository.updateNoteBody(id: id, body: body)
     }
   }
 
   func updateNoteBody(id: UUID, value: RichTextValue) {
-    performWorkspaceWrite { [weak self, repository] in
-      do {
-        try await repository.updateNoteBody(
-          id: id,
-          body: value.text,
-          attributes: value.attributes
-        )
-      } catch {
-        self?.errorMessage = error.localizedDescription
-      }
+    performWorkspaceWrite("Note body", key: "noteBody-\(id)") { [repository] in
+      try await repository.updateNoteBody(
+        id: id,
+        body: value.text,
+        attributes: value.attributes
+      )
     }
   }
 
   func storeReminderSettings(_ settings: ReminderSettings) {
     reminderSettings = settings
-    performWorkspaceWrite { [weak self, repository] in
-      do {
-        try await repository.storeReminderSettings(settings)
-      } catch {
-        self?.errorMessage = error.localizedDescription
-      }
+    performWorkspaceWrite("Reminder settings", key: "settings") { [repository] in
+      try await repository.storeReminderSettings(settings)
     }
   }
 
@@ -804,10 +822,8 @@ final class AppShellViewModel: ObservableObject {
   }
 
   func deleteNote(_ id: UUID) {
-    performWorkspaceWrite { [weak self, repository] in
-      do { try await repository.softDeleteNote(id: id) } catch {
-        self?.errorMessage = error.localizedDescription
-      }
+    performWorkspaceWrite("Delete note", key: "deleteNote-\(id)") { [repository] in
+      try await repository.softDeleteNote(id: id)
     }
   }
 
@@ -819,10 +835,8 @@ final class AppShellViewModel: ObservableObject {
         before: targetID
       )
     else { return }
-    performWorkspaceWrite { [weak self, repository] in
-      do { try await repository.reorderQuickNotes(ids: ids) } catch {
-        self?.errorMessage = error.localizedDescription
-      }
+    performWorkspaceWrite("Note order", key: "noteOrder") { [repository] in
+      try await repository.reorderQuickNotes(ids: ids)
     }
   }
 
@@ -834,18 +848,14 @@ final class AppShellViewModel: ObservableObject {
         toInsertionIndex: toInsertionIndex
       )
     else { return }
-    performWorkspaceWrite { [weak self, repository] in
-      do { try await repository.reorderQuickNotes(ids: ids) } catch {
-        self?.errorMessage = error.localizedDescription
-      }
+    performWorkspaceWrite("Note order", key: "noteOrder") { [repository] in
+      try await repository.reorderQuickNotes(ids: ids)
     }
   }
 
   func moveQuickNote(_ noteID: UUID, to taskID: UUID) {
-    performWorkspaceWrite { [weak self, repository] in
-      do { try await repository.moveQuickNote(id: noteID, to: taskID) } catch {
-        self?.errorMessage = error.localizedDescription
-      }
+    performWorkspaceWrite("Move note", key: "move-\(noteID)") { [repository] in
+      try await repository.moveQuickNote(id: noteID, to: taskID)
     }
   }
 

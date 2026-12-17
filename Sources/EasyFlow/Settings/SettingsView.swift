@@ -416,7 +416,7 @@ struct SettingsView: View {
     case .synchronizing: "Synchronizing…"
     case .denied: "Access Denied"
     case .ambiguousList: "Multiple EasyFlow Lists"
-    case .error: "Error"
+    case .error(let message): message
     }
   }
 

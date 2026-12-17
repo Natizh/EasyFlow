@@ -96,6 +96,14 @@ struct PanelStateMachine: Equatable, Sendable {
   private(set) var state: PanelInteractionState = .hidden
   let timing: PanelTiming
   private var auxiliaryIsPresented = false
+  private var deferredReminder: UUID?
+
+  mutating func takeDeferredReminder(activeIDs: [UUID]) -> UUID? {
+    guard !auxiliaryIsPresented else { return nil }
+    defer { deferredReminder = nil }
+    guard let id = deferredReminder, activeIDs.contains(id) else { return nil }
+    return id
+  }
   private var keyboardNavigationIsActive = false
 
   init(timing: PanelTiming = PanelTiming()) {
@@ -118,6 +126,7 @@ struct PanelStateMachine: Equatable, Sendable {
       timing: timing, preserving: state, auxiliaryIsPresented: auxiliaryIsPresented
     )
     result.keyboardNavigationIsActive = keyboardNavigationIsActive
+    result.deferredReminder = deferredReminder
     return result
   }
 
@@ -134,6 +143,7 @@ struct PanelStateMachine: Equatable, Sendable {
         .cancel(timer: .mainDismissal), .hideMain(restoreFocus: false)]
     }
     if event == .dismissWorkspace {
+      deferredReminder = nil
       keyboardNavigationIsActive = false
       state = .hidden
       return [.cancel(timer: .activationDwell), .cancel(timer: .secondaryDismissal),
@@ -187,7 +197,10 @@ struct PanelStateMachine: Equatable, Sendable {
       }
       return []
     }
-    if auxiliaryIsPresented { return [] }
+    if auxiliaryIsPresented {
+      if case .openFromReminder(.task(let id)) = event { deferredReminder = id }
+      return []
+    }
     if case .openFromReminder(let context) = event {
       state = .secondaryVisible(context: context)
       return [

@@ -18,6 +18,7 @@ final class RemindersSyncCoordinator: ObservableObject {
   private let repository: WorkspaceRepository
   private let adapter: RemindersAdapter
   private var syncTask: Task<Void, Never>?
+  private var needsAnotherPass = false
   private var changesTask: Task<Void, Never>?
 
   init(repository: WorkspaceRepository, adapter: RemindersAdapter) {
@@ -73,24 +74,44 @@ final class RemindersSyncCoordinator: ObservableObject {
     if adapter.authorizationState == .fullAccess { synchronize() } else { requestAccess() }
   }
 
+  func localCoreChanged() {
+    guard adapter.authorizationState == .fullAccess else { return }
+    synchronize()
+  }
+
   func synchronize() {
-    guard syncTask == nil else { return }
+    guard syncTask == nil else {
+      needsAnotherPass = true
+      return
+    }
     status = .synchronizing
     syncTask = Task { [weak self] in
       guard let self else { return }
       defer { self.syncTask = nil }
       await self.performSynchronization()
+      while self.needsAnotherPass && !Task.isCancelled {
+        self.needsAnotherPass = false
+        self.status = .synchronizing
+        await self.performSynchronization()
+      }
     }
   }
 
   private func performSynchronization() async {
     guard adapter.authorizationState == .fullAccess else {
+      try? await repository.invalidateMissingEvidence()
       status = .denied
       return
     }
     do {
       let persisted = try await repository.storedReminderListIdentifier()
       let lists = try adapter.lists()
+      // Never compare mappings from one list against a replacement list.
+      if let persisted, !lists.contains(where: { $0.id == persisted && $0.isWritable }) {
+        try await repository.invalidateMissingEvidence()
+        status = .error("Original list unavailable")
+        return
+      }
       let list: ReminderListSnapshot
       switch ReminderListSelector.select(persistedIdentifier: persisted, lists: lists) {
       case .use(let existing):
@@ -101,11 +122,24 @@ final class RemindersSyncCoordinator: ObservableObject {
         status = .ambiguousList
         return
       }
-      try await repository.storeReminderListIdentifier(list.id)
+      if persisted == nil {
+        try await repository.invalidateMissingEvidence()
+        try await repository.storeReminderListIdentifier(list.id)
+      }
       let externalItems = try await adapter.reminders(inList: list.id)
-      try await reconcile(list: list, externalItems: externalItems)
-      status = .connected
+      try Task.checkCancellation()
+      // Access or the selected calendar can disappear while EventKit is fetching.
+      guard adapter.authorizationState == .fullAccess,
+        try adapter.lists().contains(where: { $0.id == list.id && $0.isWritable })
+      else {
+        try await repository.invalidateMissingEvidence()
+        status = adapter.authorizationState == .fullAccess ? .error("Original list unavailable") : .denied
+        return
+      }
+      let complete = try await reconcile(list: list, externalItems: externalItems)
+      status = complete ? .connected : .error("Changes pending")
     } catch {
+      try? await repository.invalidateMissingEvidence()
       status = .error("Synchronization failed")
     }
   }
@@ -113,12 +147,16 @@ final class RemindersSyncCoordinator: ObservableObject {
   private func reconcile(
     list: ReminderListSnapshot,
     externalItems: [ReminderItemSnapshot]
-  ) async throws {
+  ) async throws -> Bool {
+    var complete = true
     let deletionTombstones = try await repository.reminderDeletionTombstones()
     let states = try await repository.syncTaskStates()
-    var externalByID = Dictionary(
-      uniqueKeysWithValues: externalItems.map { ($0.calendarItemIdentifier, $0) }
-    )
+    var externalByID: [String: ReminderItemSnapshot] = [:]
+    for item in externalItems {
+      let id = item.calendarItemIdentifier
+      guard !id.isEmpty, externalByID[id] == nil else { throw CocoaError(.fileReadCorruptFile) }
+      externalByID[id] = item
+    }
 
     for tombstone in deletionTombstones {
       try Task.checkCancellation()
@@ -130,6 +168,7 @@ final class RemindersSyncCoordinator: ObservableObject {
         try adapter.deleteReminder(identifier: tombstone.calendarItemIdentifier)
         try await repository.completeReminderDeletion(taskID: tombstone.taskID)
       } catch {
+        complete = false
         try await repository.markReminderDeletionFailure(
           taskID: tombstone.taskID,
           code: "delete"
@@ -149,13 +188,16 @@ final class RemindersSyncCoordinator: ObservableObject {
             try adapter.deleteReminder(identifier: identifier)
             try await repository.confirmExternalDeletion(taskID: task.id)
           } catch {
+            complete = false
             try await repository.markSyncFailure(taskID: task.id, code: "delete")
           }
+        } else if sync?.pendingMutation == .delete {
+          try await repository.confirmExternalDeletion(taskID: task.id)
         }
         continue
       }
 
-      guard let identifier = sync?.calendarItemIdentifier else {
+      guard let sync, let identifier = sync.calendarItemIdentifier else {
         do {
           let created = try adapter.createReminder(
             inList: list.id,
@@ -168,25 +210,33 @@ final class RemindersSyncCoordinator: ObservableObject {
             externalIdentifier: created.externalIdentifier,
             title: created.title,
             isCompleted: created.isCompleted,
-            externalModifiedAt: created.lastModifiedAt
+            externalModifiedAt: created.lastModifiedAt,
+            expected: task
           )
         } catch {
+          complete = false
           try await repository.markSyncFailure(taskID: task.id, code: "create")
         }
         continue
       }
 
       guard let external = externalByID.removeValue(forKey: identifier) else {
-        if (sync?.retryCount ?? 0) > 0 {
-          try await repository.confirmExternalDeletion(taskID: task.id)
+        if sync.lastErrorCode == WorkspaceRepository.confirmedAbsence {
+          let deleted = try await repository.confirmExternalDeletion(
+            taskID: task.id, expectedMapping: identifier
+          )
+          if !deleted { complete = false }
         } else {
-          try await repository.markSyncFailure(taskID: task.id, code: "missing")
+          complete = false
+          try await repository.markSyncFailure(taskID: task.id, code: WorkspaceRepository.confirmedAbsence)
         }
         continue
       }
       do {
-        try await reconcileMapped(task: task, sync: sync!, external: external)
+        let resolved = try await reconcileMapped(task: task, sync: sync, external: external)
+        if !resolved { complete = false }
       } catch {
+        complete = false
         try await repository.markSyncFailure(taskID: task.id, code: "update")
       }
     }
@@ -202,35 +252,37 @@ final class RemindersSyncCoordinator: ObservableObject {
         externalModifiedAt: external.lastModifiedAt
       )
     }
+    return complete
   }
 
   private func reconcileMapped(
     task: MainTask,
     sync: ReminderSyncRecord,
     external: ReminderItemSnapshot
-  ) async throws {
-    let external =
-      if task.completedAt != nil && !external.isCompleted {
-        try adapter.updateReminder(
-          identifier: external.calendarItemIdentifier,
-          title: external.title,
-          isCompleted: true
-        )
-      } else {
-        external
-      }
+  ) async throws -> Bool {
     guard let baselineTitle = sync.baselineTitle,
       let baselineCompleted = sync.baselineCompleted
     else {
+      let external =
+        if task.completedAt != nil && !external.isCompleted {
+          try adapter.updateReminder(
+            identifier: external.calendarItemIdentifier,
+            title: external.title,
+            isCompleted: true
+          )
+        } else {
+          external
+        }
       try await repository.markSyncSuccess(
         taskID: task.id,
         calendarItemIdentifier: external.calendarItemIdentifier,
         externalIdentifier: external.externalIdentifier,
         title: external.title,
         isCompleted: external.isCompleted,
-        externalModifiedAt: external.lastModifiedAt
+        externalModifiedAt: external.lastModifiedAt,
+        expected: task
       )
-      return
+      return true
     }
     let decision = ReminderReconciler.decide(
       local: ReminderCore(title: task.title, isCompleted: task.completedAt != nil),
@@ -242,14 +294,19 @@ final class RemindersSyncCoordinator: ObservableObject {
     switch decision {
     case .conflict:
       try await repository.markSyncFailure(taskID: task.id, code: "conflict")
+      return false
     case .noChange(let core):
+      if sync.pendingMutation == nil && sync.lastErrorCode == nil && sync.retryCount == 0
+        && sync.baselineTitle == core.title && sync.baselineCompleted == core.isCompleted
+        && sync.baselineExternalModifiedAt == external.lastModifiedAt { return true }
       try await repository.markSyncSuccess(
         taskID: task.id,
         calendarItemIdentifier: external.calendarItemIdentifier,
         externalIdentifier: external.externalIdentifier,
         title: core.title,
         isCompleted: core.isCompleted,
-        externalModifiedAt: external.lastModifiedAt
+        externalModifiedAt: external.lastModifiedAt,
+        expected: task
       )
     case .apply(let core, let pushExternal, _):
       let finalExternal =
@@ -265,8 +322,10 @@ final class RemindersSyncCoordinator: ObservableObject {
         isCompleted: core.isCompleted,
         calendarItemIdentifier: finalExternal.calendarItemIdentifier,
         externalIdentifier: finalExternal.externalIdentifier,
-        externalModifiedAt: finalExternal.lastModifiedAt
+        externalModifiedAt: finalExternal.lastModifiedAt,
+        expected: task
       )
     }
+    return true
   }
 }

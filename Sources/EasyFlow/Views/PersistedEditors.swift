@@ -6,12 +6,14 @@ struct PersistedTextField: View {
   let onSave: (String) -> Void
   @State private var text: String
   @FocusState private var isFocused: Bool
+  @State private var baseline: String
 
   init(title: String, value: String, onSave: @escaping (String) -> Void) {
     self.title = title
     self.value = value
     self.onSave = onSave
     _text = State(initialValue: value)
+    _baseline = State(initialValue: value)
   }
 
   var body: some View {
@@ -19,15 +21,33 @@ struct PersistedTextField: View {
       .accessibilityLabel(title)
       .fixedSize(horizontal: false, vertical: true)
       .focused($isFocused)
-      .onSubmit { onSave(text) }
-      .onDisappear { if text != value { onSave(text) } }
-      .onReceive(NotificationCenter.default.publisher(for: .easyFlowFlushEditors)) { _ in if text != value { onSave(text) } }
+      .onSubmit { saveIfEdited() }
+      .onDisappear { saveIfEdited() }
+      .onReceive(NotificationCenter.default.publisher(for: .easyFlowFlushEditors)) { _ in
+        saveIfEdited()
+      }
       .onChange(of: isFocused) { wasFocused, focused in
-        if wasFocused && !focused { onSave(text) }
+        if wasFocused && !focused {
+          if text != baseline {
+            saveIfEdited()
+          } else {
+            text = value
+            baseline = value
+          }
+        }
       }
       .onChange(of: value) { _, newValue in
-        if !isFocused { text = newValue }
+        if !isFocused {
+          text = newValue
+          baseline = newValue
+        }
       }
+  }
+
+  private func saveIfEdited() {
+    guard text != baseline else { return }
+    baseline = text
+    onSave(text)
   }
 }
 

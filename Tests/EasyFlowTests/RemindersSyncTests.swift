@@ -14,6 +14,9 @@ final class FakeRemindersAdapter: RemindersAdapter {
   var updateReminderCount = 0
   var deleteReminderCount = 0
   var failCreateCount = 0
+  var failRead = false
+  var revokeDuringRead = false
+  var fetchCount = 0
   var failDeleteCount = 0
   var requestAccessCount = 0
   private var nextID = 1
@@ -35,7 +38,10 @@ final class FakeRemindersAdapter: RemindersAdapter {
   }
 
   func reminders(inList identifier: String) async throws -> [ReminderItemSnapshot] {
-    itemsByList[identifier] ?? []
+    fetchCount += 1
+    if revokeDuringRead { authorizationState = .denied }
+    if failRead { throw CocoaError(.fileReadUnknown) }
+    return itemsByList[identifier] ?? []
   }
 
   func createReminder(
@@ -370,7 +376,7 @@ struct RemindersSyncCoordinatorTests {
     adapter.failCreateCount = 1
     let coordinator = RemindersSyncCoordinator(repository: repository, adapter: adapter)
     coordinator.synchronize()
-    try await connected(coordinator)
+    try await eventually { coordinator.status == .error("Changes pending") }
     #expect(adapter.itemsByList["real-list"]!.isEmpty)
     #expect(try await repository.syncTaskStates().first?.sync?.retryCount == 1)
 
@@ -403,7 +409,7 @@ struct RemindersSyncCoordinatorTests {
 
     adapter.failDeleteCount = 1
     coordinator.synchronize()
-    try await connected(coordinator)
+    try await eventually { coordinator.status == .error("Changes pending") }
     let failedTombstone = try #require(
       try await repository.reminderDeletionTombstones().first
     )
@@ -428,7 +434,7 @@ struct RemindersSyncCoordinatorTests {
     adapter.itemsByList["real-list"] = []
 
     coordinator.synchronize()
-    try await connected(coordinator)
+    try await eventually { coordinator.status == .error("Changes pending") }
     #expect(try await repository.snapshot().activeTasks.count == 1)
     coordinator.synchronize()
     try await connected(coordinator)
@@ -623,5 +629,174 @@ struct RemindersMigrationTests {
     #expect(result.4.count == 1)
     #expect(result.4.first?.taskID == taskIDs[0])
     #expect(result.4.first?.retryCount == 2)
+  }
+}
+
+extension RemindersSyncCoordinatorTests {
+  @Test("An update error, invalid read or different list cannot confirm deletion")
+  func missingRequiresValidEvidence() async throws {
+    let repository = try makeRepository()
+    let task = try await repository.createMainTask(title: "Keep", effort: .one)
+    let adapter = configuredAdapter()
+    let sync = RemindersSyncCoordinator(repository: repository, adapter: adapter)
+    sync.synchronize()
+    try await connected(sync)
+    let original = adapter.itemsByList
+    try await repository.markSyncFailure(taskID: task.id, code: "update")
+    adapter.itemsByList["real-list"] = []
+    sync.synchronize()
+    try await eventually { sync.status == .error("Changes pending") }
+    #expect(try await repository.snapshot().activeTasks.count == 1)
+    adapter.failRead = true
+    sync.retry()
+    try await eventually { sync.status == .error("Synchronization failed") }
+    adapter.failRead = false
+    sync.retry()
+    try await eventually { sync.status == .error("Changes pending") }
+    let lists = adapter.availableLists
+    adapter.availableLists = [.init(id: "other", title: "EasyFlow", isWritable: true)]
+    sync.retry()
+    try await eventually { sync.status == .error("Original list unavailable") }
+    adapter.availableLists = lists
+    sync.retry()
+    try await eventually { sync.status == .error("Changes pending") }
+    adapter.itemsByList = original
+    sync.retry()
+    try await connected(sync)
+    #expect(try await repository.snapshot().activeTasks.map(\.id) == [task.id])
+    #expect(try await repository.syncTaskStates().first?.sync?.retryCount == 0)
+  }
+
+  @Test("Overlapping requests schedule a single trailing pass")
+  func trailingPass() async throws {
+    let adapter = configuredAdapter()
+    let sync = RemindersSyncCoordinator(repository: try makeRepository(), adapter: adapter)
+    sync.synchronize()
+    sync.synchronize()
+    sync.synchronize()
+    try await eventually { adapter.fetchCount == 2 && sync.status == .connected }
+    #expect(adapter.fetchCount == 2)
+  }
+
+  @Test("Workspace edits export without external notifications")
+  func workspaceDrivesSync() async throws {
+    let repository = try makeRepository()
+    let adapter = configuredAdapter()
+    let sync = RemindersSyncCoordinator(repository: repository, adapter: adapter)
+    let model = AppShellViewModel(repository: repository, remindersSync: sync)
+    model.start()
+    defer { model.stop() }
+    try await connected(sync)
+    model.beginNewTaskCreation()
+    model.newTaskTitle = "First"
+    model.createMainTask()
+    try await eventually { adapter.createReminderCount == 1 && sync.status == .connected }
+    let task = try #require(try await repository.snapshot().activeTasks.first)
+    let count = adapter.fetchCount
+    model.updateMainTask(id: task.id, title: " First ", effort: .four)
+    #expect(await model.flushPendingWrites())
+    #expect(adapter.fetchCount == count)
+    model.updateMainTask(id: task.id, title: "Renamed")
+    try await eventually { adapter.itemsByList["real-list"]?.first?.title == "Renamed" }
+    model.completeMainTask(task.id)
+    try await eventually { adapter.itemsByList["real-list"]?.first?.isCompleted == true }
+    model.deleteMainTask(task.id)
+    try await eventually { adapter.deleteReminderCount == 1 && sync.status == .connected }
+    #expect(adapter.createReminderCount == 1)
+  }
+}
+
+extension RemindersSyncCoordinatorTests {
+  @Test("An old missing marker cannot confirm removal, and a local edit invalidates evidence")
+  func legacyMissingMarker() async throws {
+    let repository = try makeRepository()
+    let task = try await repository.createMainTask(title: "Keep", effort: .one)
+    let adapter = configuredAdapter()
+    let sync = RemindersSyncCoordinator(repository: repository, adapter: adapter)
+    sync.synchronize()
+    try await connected(sync)
+    let identifier = try #require(adapter.itemsByList["real-list"]?.first?.calendarItemIdentifier)
+    try await repository.markSyncFailure(taskID: task.id, code: "missing")
+    adapter.itemsByList["real-list"] = []
+    sync.synchronize()
+    try await eventually { sync.status == .error("Changes pending") }
+    try await repository.updateMainTask(id: task.id, title: "Keep this change")
+    let deleted = try await repository.confirmExternalDeletion(taskID: task.id, expectedMapping: identifier)
+    #expect(!deleted)
+    #expect(try await repository.snapshot().activeTasks.first?.title == "Keep this change")
+  }
+}
+
+extension RemindersSyncCoordinatorTests {
+  @Test("Invalid snapshots and revoked access cannot confirm a missing reminder")
+  func interruptedFetch() async throws {
+    let repository = try makeRepository()
+    let task = try await repository.createMainTask(title: "Keep", effort: .one)
+    let adapter = configuredAdapter()
+    let sync = RemindersSyncCoordinator(repository: repository, adapter: adapter)
+    sync.synchronize()
+    try await connected(sync)
+    let item = try #require(adapter.itemsByList["real-list"]?.first)
+    adapter.itemsByList["real-list"] = [item, item]
+    sync.synchronize()
+    try await eventually { sync.status == .error("Synchronization failed") }
+    adapter.itemsByList["real-list"] = []
+    sync.retry()
+    try await eventually { sync.status == .error("Changes pending") }
+    adapter.revokeDuringRead = true
+    sync.retry()
+    try await eventually { sync.status == .denied }
+    adapter.revokeDuringRead = false
+    adapter.authorizationState = .fullAccess
+    sync.retry()
+    try await eventually { sync.status == .error("Changes pending") }
+    #expect(try await repository.snapshot().activeTasks.map(\.id) == [task.id])
+  }
+}
+
+extension RemindersSyncCoordinatorTests {
+  @Test("Completing a task resolves concurrent renames before writing to Reminders")
+  func completionAndRename() async throws {
+    let repository = try makeRepository()
+    let task = try await repository.createMainTask(title: "Original", effort: .one)
+    let adapter = configuredAdapter()
+    let sync = RemindersSyncCoordinator(repository: repository, adapter: adapter)
+    sync.synchronize()
+    try await connected(sync)
+    adapter.itemsByList["real-list"]?[0].title = "Older remote rename"
+    adapter.itemsByList["real-list"]?[0].lastModifiedAt = .distantPast
+    try await repository.updateMainTask(id: task.id, title: "Newer local rename")
+    try await repository.completeMainTask(id: task.id)
+    sync.synchronize()
+    try await connected(sync)
+    #expect(adapter.updateReminderCount == 1)
+    #expect(adapter.itemsByList["real-list"]?.first?.title == "Newer local rename")
+    #expect(adapter.itemsByList["real-list"]?.first?.isCompleted == true)
+    #expect(try await repository.snapshot().recentlyCompleted.first?.title == "Newer local rename")
+  }
+
+  @Test("Late editor and completion callbacks preserve a pending deletion through retention")
+  func lateCallbacksAfterDelete() async throws {
+    let repository = try makeRepository()
+    let task = try await repository.createMainTask(title: "Delete", effort: .one)
+    let adapter = configuredAdapter()
+    let sync = RemindersSyncCoordinator(repository: repository, adapter: adapter)
+    sync.synchronize()
+    try await connected(sync)
+    try await repository.softDeleteMainTask(id: task.id)
+    try await repository.updateMainTask(id: task.id, title: "Late")
+    try await repository.completeMainTask(id: task.id)
+    #expect(try await repository.syncTaskStates().first?.sync?.pendingMutation == .delete)
+    // Keep the first deletion distinct at SQLite timestamp precision.
+    try await Task.sleep(for: .milliseconds(10))
+    for _ in 0..<WorkspaceRepository.deletedMainTaskRetentionLimit {
+      let other = try await repository.createMainTask(title: "Other", effort: .one)
+      try await repository.softDeleteMainTask(id: other.id)
+    }
+    #expect(try await repository.reminderDeletionTombstones().first?.taskID == task.id)
+    sync.synchronize()
+    try await connected(sync)
+    #expect(try await repository.snapshot().activeTasks.isEmpty)
+    #expect(adapter.itemsByList["real-list"]?.isEmpty == true)
   }
 }

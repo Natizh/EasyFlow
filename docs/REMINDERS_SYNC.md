@@ -52,12 +52,10 @@ Do not repeatedly prompt after authorization has been decided.
 ## List discovery and creation
 
 1. Fetch available Reminder calendars/lists after authorization.
-2. Prefer a previously stored list identifier when it still resolves and represents the expected list.
-3. Otherwise locate the dedicated list by the approved name `EasyFlow` using a documented deterministic rule when multiple matches exist.
-4. If no suitable list exists, create it in an available writable Reminders source and persist its identifier.
-5. If the source/list is unavailable or duplicated ambiguously, stop destructive reconciliation and present a recoverable state rather than guessing.
-
-Implemented selection order is: resolved persisted writable identifier; otherwise exactly one writable exact-name `EasyFlow` list; otherwise create only when none exists; otherwise stop with ambiguity. The user's manually created single list is reused when discovered and is never duplicated by that path.
+2. If a list identifier is stored, use only that writable list. Pause synchronization if it becomes unavailable.
+3. On first setup, reuse a single writable list named `EasyFlow`. Stop if several writable lists match.
+4. If no suitable list exists on first setup, create one in an available writable Reminders source.
+5. Persist the selected identifier before the first reconciliation.
 
 ## Initial import and reconciliation
 
@@ -138,3 +136,11 @@ Automated tests cover:
 - retry and stale-result behavior.
 
 Manual tests cover real permission dialogs, list creation, changes from another Apple device, iCloud delay, revoked access, external list deletion, and app relaunch during pending work. Use test Reminders content only; never place live private data in fixtures, logs, screenshots, or Git.
+
+### Recovery and local changes
+
+After committing a local create, rename, completion or deletion, the workspace requests reconciliation when access is available. Requests during a run share one trailing pass. Local-only edits and normalized titles equal to the stored title do not trigger export. Partial failures keep Retry visible. A successful fetch alone cannot resolve a failed write.
+
+Only a valid fetch from the same writable list can supply evidence of disappearance. An unavailable original list pauses synchronization until access is restored. A nil fetch, authorization failure or unavailable calendar cannot be interpreted as an empty list. Previous generic errors and legacy missing markers never count as a confirmed absence. The second observation checks the mapping and evidence again inside the deletion transaction.
+
+Resolve concurrent renames from the fetched modification date before exporting completion. A single write carries both resolved fields. Late editor or completion callbacks for a deleted task leave its deletion pending until synchronization succeeds.

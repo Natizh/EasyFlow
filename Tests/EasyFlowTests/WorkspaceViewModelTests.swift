@@ -38,8 +38,9 @@ struct WorkspaceViewModelTests {
     try await eventually {
       model.snapshot.quickNotes.count == 1 && model.quickNoteDraft.isEmpty
     }
-    #expect(model.snapshot.quickNotes[0].body == "First capture")
-    #expect(!model.snapshot.quickNotes[0].body.contains("\n"))
+    let first = try #require(model.snapshot.quickNotes.first)
+    #expect(first.body == "First capture")
+    #expect(!first.body.contains("\n"))
     #expect(model.focusRequestID == 1)
 
     model.setQuickNoteDraft("Second capture")

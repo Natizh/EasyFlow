@@ -53,6 +53,20 @@ struct SoftwareUpdateTests {
     } else { Issue.record("Expected a newer stable release") }
   }
 
+  @Test("GitHub canonical URL casing supports a patch update without accepting other repositories")
+  func canonicalFeed() throws {
+    let installed = try #require(SemanticVersion("1.5.0"))
+    let data = releaseJSON("1.5.1", repository: "Natizh/EasyFlow")
+    guard case .available(let candidate) = try GitHubUpdateFeed.interpret(data, installed: installed)
+    else { Issue.record("Expected an update"); return }
+    #expect(candidate.hasSignedAssets)
+    #expect(candidate.version == SemanticVersion("1.5.1"))
+    #expect(throws: UpdateFeedError.self) {
+      try GitHubUpdateFeed.interpret(releaseJSON("1.5.1", repository: "Natizh/EasyFlowOther"),
+        installed: installed)
+    }
+  }
+
   @Test("Malformed feed and missing or untrusted assets fail closed")
   func feedValidation() throws {
     #expect(throws: UpdateFeedError.self) {
@@ -277,7 +291,8 @@ struct SoftwareUpdateTests {
     }
   }
 
-  @Test("Optional signed package verifies and replaces an isolated older app")
+  @Test("Optional signed package verifies and replaces an isolated older app",
+    .enabled(if: ProcessInfo.processInfo.environment["EASYFLOW_SIGNED_PACKAGE_FIXTURE"] != nil))
   func signedPackageSmoke() throws {
     guard let base = ProcessInfo.processInfo.environment["EASYFLOW_SIGNED_PACKAGE_FIXTURE"] else {
       return
@@ -321,8 +336,8 @@ struct SoftwareUpdateTests {
     try FileManager.default.copyItem(at: app, to: installed)
     let plist = installed.appendingPathComponent("Contents/Info.plist")
     let oldInfo = try #require(NSMutableDictionary(contentsOf: plist))
-    oldInfo["CFBundleShortVersionString"] = "1.4.9"
-    oldInfo["CFBundleVersion"] = "8"
+    oldInfo["CFBundleShortVersionString"] = "1.5.0"
+    oldInfo["CFBundleVersion"] = "9"
     #expect(oldInfo.write(to: plist, atomically: true))
     try UpdateSecurity.runFixedTool("/usr/bin/codesign",
       arguments: ["--force", "--deep", "--sign", "-", installed.path])
@@ -333,7 +348,7 @@ struct SoftwareUpdateTests {
     }
     try UpdateSecurity.validateApp(at: installed, expectedVersion: version)
     let backupInfo = try #require(NSDictionary(contentsOf: backup.appendingPathComponent("Contents/Info.plist")))
-    #expect(backupInfo["CFBundleShortVersionString"] as? String == "1.4.9")
+    #expect(backupInfo["CFBundleShortVersionString"] as? String == "1.5.0")
     #expect(try String(contentsOf: userData, encoding: .utf8) == "isolated workspace")
   }
 
@@ -382,10 +397,10 @@ struct SoftwareUpdateTests {
 
   private func releaseJSON(
     _ version: String, draft: Bool = false, prerelease: Bool = false,
-    signedAssets: Bool = true, foreignURL: Bool = false
+    signedAssets: Bool = true, foreignURL: Bool = false, repository: String = "Natizh/easyflow"
   ) -> Data {
     let tag = "v\(version)"
-    let root = "https://github.com/Natizh/easyflow/releases/download/\(tag)/"
+    let root = "https://github.com/\(repository)/releases/download/\(tag)/"
     let names = signedAssets
       ? [GitHubUpdateFeed.archiveName, GitHubUpdateFeed.manifestName, GitHubUpdateFeed.signatureName]
       : [GitHubUpdateFeed.archiveName]
@@ -394,7 +409,7 @@ struct SoftwareUpdateTests {
     }
     let value: [String: Any] = [
       "tag_name": tag,
-      "html_url": foreignURL ? "https://example.invalid/release" : "https://github.com/Natizh/easyflow/releases/tag/\(tag)",
+      "html_url": foreignURL ? "https://example.invalid/release" : "https://github.com/\(repository)/releases/tag/\(tag)",
       "body": "Release notes",
       "draft": draft,
       "prerelease": prerelease,

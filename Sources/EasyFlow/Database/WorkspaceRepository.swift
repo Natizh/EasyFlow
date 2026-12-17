@@ -24,14 +24,14 @@ actor WorkspaceRepository {
   }
 
   func snapshot() throws -> WorkspaceSnapshot {
-    try database.queue.read(Self.fetchSnapshot)
+    try database.queue.read { try Self.fetchSnapshot($0, visibleOnly: false) }
   }
 
   func observe() -> AsyncThrowingStream<WorkspaceSnapshot, Error> {
     let queue = database.queue
     return AsyncThrowingStream { continuation in
       let box = ObservationTokenBox()
-      let observation = ValueObservation.tracking(Self.fetchSnapshot)
+      let observation = ValueObservation.tracking { try Self.fetchSnapshot($0, visibleOnly: true) }
       box.token = observation.start(
         in: queue,
         scheduling: .async(onQueue: .main),
@@ -88,6 +88,7 @@ actor WorkspaceRepository {
     }
   }
 
+  @discardableResult
   func updateMainTask(
     id: UUID,
     title: String? = nil,
@@ -95,11 +96,14 @@ actor WorkspaceRepository {
     description: String? = nil,
     descriptionAttributes: RichTextAttributes? = nil,
     style: ItemStyle? = nil
-  ) throws {
+  ) throws -> Bool {
     try database.queue.write { database in
       guard var task = try MainTask.fetchOne(database, key: id) else {
         throw WorkspaceError.taskNotFound
       }
+      // A disappearing editor must never replace a pending deletion with an update.
+      guard task.deletedAt == nil else { return false }
+      let previousTitle = task.title
       if let title {
         let cleanTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleanTitle.isEmpty else { throw WorkspaceError.emptyTitle }
@@ -115,9 +119,12 @@ actor WorkspaceRepository {
         task.highlightColor = style.highlightColor
         task.isUnderlined = style.isUnderlined
       }
+      let renamed = task.title != previousTitle
+      guard renamed || effort != nil || description != nil || descriptionAttributes != nil || style != nil
+      else { return false }
       task.updatedAt = now()
       try task.update(database)
-      if title != nil {
+      if renamed {
         try Self.markPending(
           database,
           taskID: task.id,
@@ -126,6 +133,7 @@ actor WorkspaceRepository {
           timestamp: task.updatedAt
         )
       }
+      return renamed
     }
   }
 
@@ -145,6 +153,7 @@ actor WorkspaceRepository {
       guard var task = try MainTask.fetchOne(database, key: id) else {
         throw WorkspaceError.taskNotFound
       }
+      guard task.deletedAt == nil, task.completedAt == nil else { return }
       let timestamp = now()
       task.completedAt = timestamp
       task.updatedAt = timestamp
@@ -208,7 +217,8 @@ actor WorkspaceRepository {
     let timestamp = now()
 
     return try database.queue.write { database in
-      guard try MainTask.fetchOne(database, key: mainTaskID) != nil else {
+      guard let parent = try MainTask.fetchOne(database, key: mainTaskID),
+        parent.deletedAt == nil, parent.completedAt == nil else {
         throw WorkspaceError.taskNotFound
       }
       let nextIndex = try Self.nextSortIndex(
@@ -531,7 +541,7 @@ actor WorkspaceRepository {
         throw WorkspaceError.noteNotFound
       }
       guard let task = try MainTask.fetchOne(database, key: mainTaskID),
-        task.deletedAt == nil
+        task.deletedAt == nil, task.completedAt == nil
       else {
         throw WorkspaceError.taskNotFound
       }
@@ -714,16 +724,22 @@ actor WorkspaceRepository {
     isCompleted: Bool,
     calendarItemIdentifier: String,
     externalIdentifier: String?,
-    externalModifiedAt: Date?
+    externalModifiedAt: Date?,
+    expected: MainTask? = nil
   ) throws {
     try database.queue.write { database in
       guard var task = try MainTask.fetchOne(database, key: taskID) else {
         throw WorkspaceError.taskNotFound
       }
       let timestamp = now()
-      let effectiveIsCompleted = isCompleted || task.completedAt != nil
-      task.title = title
-      task.completedAt = effectiveIsCompleted ? (task.completedAt ?? timestamp) : nil
+      let changed = expected.map {
+        task.title != $0.title || task.completedAt != $0.completedAt || task.deletedAt != $0.deletedAt
+      } ?? false
+      // Merge independent changes even if the other field changed during the fetch.
+      if task.deletedAt == nil {
+        if expected == nil || task.title == expected?.title { task.title = title }
+        if isCompleted { task.completedAt = task.completedAt ?? timestamp }
+      }
       task.reminderIdentifier = calendarItemIdentifier
       task.updatedAt = timestamp
       try task.update(database)
@@ -746,10 +762,10 @@ actor WorkspaceRepository {
       sync.calendarItemIdentifier = calendarItemIdentifier
       sync.externalIdentifier = externalIdentifier
       sync.baselineTitle = title
-      sync.baselineCompleted = effectiveIsCompleted
+      sync.baselineCompleted = isCompleted
       sync.baselineExternalModifiedAt = externalModifiedAt
       sync.lastSuccessfulSyncAt = timestamp
-      sync.pendingMutation = nil
+      if !changed { sync.pendingMutation = nil }
       sync.retryCount = 0
       sync.lastErrorCode = nil
       try sync.save(database)
@@ -762,13 +778,16 @@ actor WorkspaceRepository {
     externalIdentifier: String?,
     title: String,
     isCompleted: Bool,
-    externalModifiedAt: Date?
+    externalModifiedAt: Date?,
+    expected: MainTask? = nil
   ) throws {
     try database.queue.write { database in
       guard var task = try MainTask.fetchOne(database, key: taskID) else {
         throw WorkspaceError.taskNotFound
       }
-      let effectiveIsCompleted = isCompleted || task.completedAt != nil
+      let changed = expected.map {
+        task.title != $0.title || task.completedAt != $0.completedAt || task.deletedAt != $0.deletedAt
+      } ?? false
       task.reminderIdentifier = calendarItemIdentifier
       try task.update(database)
       var sync =
@@ -790,13 +809,25 @@ actor WorkspaceRepository {
       sync.calendarItemIdentifier = calendarItemIdentifier
       sync.externalIdentifier = externalIdentifier
       sync.baselineTitle = title
-      sync.baselineCompleted = effectiveIsCompleted
+      sync.baselineCompleted = isCompleted
       sync.baselineExternalModifiedAt = externalModifiedAt
       sync.lastSuccessfulSyncAt = now()
-      sync.pendingMutation = nil
+      if !changed { sync.pendingMutation = nil }
       sync.retryCount = 0
       sync.lastErrorCode = nil
       try sync.save(database)
+    }
+  }
+
+  // Legacy "missing" rows could have come from failed EventKit reads.
+  static let confirmedAbsence = "missing.valid"
+
+  func invalidateMissingEvidence() throws {
+    try database.queue.write { db in
+      try db.execute(sql: """
+        UPDATE reminderSync SET lastErrorCode = NULL
+        WHERE lastErrorCode = ?
+        """, arguments: [Self.confirmedAbsence])
     }
   }
 
@@ -811,24 +842,33 @@ actor WorkspaceRepository {
     }
   }
 
-  func confirmExternalDeletion(taskID: UUID) throws {
+  @discardableResult
+  func confirmExternalDeletion(taskID: UUID, expectedMapping: String? = nil) throws -> Bool {
     defer { try? maintainAttachmentFiles() }
-    try database.queue.write { database in
-      guard var task = try MainTask.fetchOne(database, key: taskID) else { return }
+    return try database.queue.write { database in
+      guard var task = try MainTask.fetchOne(database, key: taskID) else { return true }
+      let sync = try ReminderSyncRecord.fetchOne(database, key: taskID)
+      if let expectedMapping {
+        guard sync?.calendarItemIdentifier == expectedMapping,
+          sync?.lastErrorCode == Self.confirmedAbsence else { return false }
+      }
       let timestamp = now()
-      task.deletedAt = timestamp
+      task.deletedAt = task.deletedAt ?? timestamp
       task.updatedAt = timestamp
       try task.update(database)
-      if var sync = try ReminderSyncRecord.fetchOne(database, key: taskID) {
+      if var sync {
+        sync.lastErrorCode = nil
+        sync.retryCount = 0
         sync.pendingMutation = nil
         sync.lastSuccessfulSyncAt = timestamp
         try sync.update(database)
       }
       try Self.enforceDeletedMainTaskRetention(in: database)
+      return true
     }
   }
 
-  private static func fetchSnapshot(_ database: Database) throws -> WorkspaceSnapshot {
+  private static func fetchSnapshot(_ database: Database, visibleOnly: Bool) throws -> WorkspaceSnapshot {
     let activeTasks =
       try MainTask
       .filter(Column("deletedAt") == nil && Column("completedAt") == nil)
@@ -840,16 +880,22 @@ actor WorkspaceRepository {
       .order(Column("completedAt").desc, Column("id"))
       .limit(5)
       .fetchAll(database)
-    let steps =
-      try TaskStep
-      .filter(Column("deletedAt") == nil)
+    // Keep history in storage, but avoid decoding its children on every UI refresh.
+    let activeIDs = "SELECT id FROM mainTask WHERE deletedAt IS NULL AND completedAt IS NULL"
+    let visibleNotes = "deletedAt IS NULL AND (mainTaskID IS NULL OR mainTaskID IN (\(activeIDs)))"
+    let steps = try TaskStep
+      .filter(sql: visibleOnly ? "deletedAt IS NULL AND mainTaskID IN (\(activeIDs))" : "deletedAt IS NULL")
       .order(Column("mainTaskID"), Column("sortIndex"), Column("id"))
       .fetchAll(database)
-    let notes =
-      try WorkspaceNote
-      .filter(Column("deletedAt") == nil)
+    let notes = try WorkspaceNote
+      .filter(sql: visibleOnly ? visibleNotes : "deletedAt IS NULL")
       .order(Column("mainTaskID"), Column("sortIndex"), Column("id"))
       .fetchAll(database)
+    let images = try NoteAttachment
+      .filter(sql: visibleOnly
+        ? "noteID IN (SELECT id FROM workspaceNote WHERE \(visibleNotes))"
+        : "noteID IS NOT NULL")
+      .order(Column("sortIndex"), Column("id")).fetchAll(database)
     let draft = try QuickNoteDraft.fetchOne(
       database,
       key: QuickNoteDraft.singletonID
@@ -865,9 +911,7 @@ actor WorkspaceRepository {
         by: { $0.mainTaskID! }
       ),
       draft: draft,
-      attachmentsByNote: Dictionary(grouping: try NoteAttachment
-        .filter(Column("noteID") != nil)
-        .order(Column("sortIndex"), Column("id")).fetchAll(database), by: { $0.noteID! }),
+      attachmentsByNote: Dictionary(grouping: images, by: { $0.noteID! }),
       draftAttachments: try NoteAttachment.filter(Column("draftID") != nil)
         .order(Column("sortIndex"), Column("id")).fetchAll(database),
       reminderSettings: try fetchReminderSettings(database)

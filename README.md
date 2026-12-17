@@ -43,7 +43,7 @@ Standard and Frosted appearances work on macOS 14+. Optional Liquid Glass requir
 
 **First launch:** the community app is ad-hoc signed and is not Apple Developer ID signed or notarized. If macOS blocks it, use **System Settings → Privacy & Security → Open Anyway** for EasyFlow, then confirm the prompt. See the [installation guide](docs/INSTALLATION.md#first-launch-and-macos-security) for the full steps.
 
-**Updates:** v1.5.0 introduced signed in-app updates. Install that release or a newer public build manually first; subsequent verified releases can be installed from Settings. Update signing is separate from Apple notarization.
+**Updates:** If you use v1.5.0 or earlier, install v1.5.1 or a later public build manually when available. The v1.5.0 updater rejects GitHub’s current repository capitalization. Later signed updates can be installed from Settings. Update signing is separate from Apple notarization.
 
 [Installation, updates, and removal](docs/INSTALLATION.md) · [Build from source](CONTRIBUTING.md#build-and-run)
 

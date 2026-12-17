@@ -2,9 +2,25 @@ import SwiftUI
 
 struct MainPanelView: View {
   @ObservedObject var model: AppShellViewModel
+  @State private var discardID: UUID?
 
   var body: some View {
     VStack(alignment: .leading, spacing: 16) {
+      if let change = model.unsavedChange {
+        HStack {
+          Text("Unsaved: \(change)").font(.caption)
+          Spacer()
+          Button("Retry") { model.retryFailedWrite() }
+          Button("Discard…", role: .destructive) { discardID = model.unsavedChangeID }
+            .confirmationDialog("Discard this unsaved change?", isPresented: Binding(
+              get: { discardID != nil },
+              set: { if !$0 { discardID = nil } }
+            ), titleVisibility: .visible, presenting: discardID) { id in
+              Button("Discard", role: .destructive) { model.discardFailedWrite(id: id) }
+              Button("Cancel", role: .cancel) {}
+            }
+        }
+      }
       quickNotes
       mainTasks
       collapseStripAndRecentlyCompleted
@@ -247,6 +263,7 @@ private struct NewTaskComposer: View {
     .onChange(of: model.newTaskTitleFocusRequestID) { _, _ in
       focusedField = .title
     }
+    .disabled(model.isSubmittingNewTask)
     .onExitCommand { model.cancelNewTaskCreation() }
   }
 }
