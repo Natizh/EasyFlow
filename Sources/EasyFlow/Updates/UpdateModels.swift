@@ -124,13 +124,20 @@ enum GitHubUpdateFeed {
   }
 
   private static func validReleasePage(_ url: URL, tag: String) -> Bool {
-    url.scheme == "https" && url.host == "github.com"
-      && url.path == "/Natizh/easyflow/releases/tag/\(tag)"
+    validGitHubURL(url, suffix: "tag/\(tag)")
   }
 
   private static func validAssetURL(_ url: URL, tag: String, name: String) -> Bool {
-    url.scheme == "https" && url.host == "github.com"
-      && url.path == "/Natizh/easyflow/releases/download/\(tag)/\(name)"
+    validGitHubURL(url, suffix: "download/\(tag)/\(name)")
+  }
+
+  private static func validGitHubURL(_ url: URL, suffix: String) -> Bool {
+    // GitHub returns the canonical repository spelling even for lowercase API requests.
+    guard url.scheme == "https", url.host == "github.com", url.port == nil,
+      url.user == nil, url.password == nil, url.query == nil, url.fragment == nil
+    else { return false }
+    return url.path == "/Natizh/EasyFlow/releases/\(suffix)"
+      || url.path == "/\(repository)/releases/\(suffix)"
   }
 }
 
